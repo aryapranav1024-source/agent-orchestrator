@@ -44,6 +44,11 @@ def main() -> None:
         default=1,
         help="Maximum parallel tasks (default: 1).",
     )
+    parser.add_argument(
+        "--no-critic",
+        action="store_true",
+        help="Disable critic reviews to save API calls.",
+    )
     args = parser.parse_args()
 
     if bool(args.goal) == bool(args.resume):
@@ -56,16 +61,19 @@ def main() -> None:
 
     store = SQLiteStateStore(args.db)
     llm_client = create_default_client(env_path=ROOT / ".env")
-    registry = create_default_registry(workspace_dir=ROOT / "workspace")
+    workspace_dir = ROOT / "workspace"
+    registry = create_default_registry(workspace_dir=workspace_dir)
     config = OrchestratorConfig(
         max_concurrency=max(1, args.concurrency),
         task_timeout_seconds=args.timeout,
         max_task_retries=2,
+        enable_critic=not args.no_critic,
     )
     orchestrator = Orchestrator(
         llm_client=llm_client,
         tool_registry=registry,
         state_store=store,
+        workspace_dir=workspace_dir,
         config=config,
     )
 
@@ -84,6 +92,12 @@ def main() -> None:
         print(f"- [{task.status}] {task.id}: {task.title} (attempts={task.attempt})")
         if task.error:
             print(f"    error: {task.error}")
+        critiques = store.get_critiques(run_record.id, task_id=task.id)
+        for review in critiques:
+            print(
+                f"    critic [attempt {review.attempt}]: "
+                f"{review.verdict} ({review.score}/10) - {review.feedback}"
+            )
 
     print("\n=== Final Result ===")
     print(f"Run ID       : {run_record.id}")

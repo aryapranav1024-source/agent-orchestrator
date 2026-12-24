@@ -7,12 +7,14 @@ import threading
 import time
 from pathlib import Path
 
-from orchestrator.agents.models import AgentResult
+from orchestrator.agents.models import AgentResult, AgentStep
 from orchestrator.core.engine import Orchestrator
 from orchestrator.core.models import OrchestratorConfig, TaskRecord, TaskSpec
 from orchestrator.llm.client import FallbackLLMClient
 from orchestrator.llm.mock import MockProvider
+from orchestrator.llm.models import ToolCall
 from orchestrator.state.store import SQLiteStateStore
+from orchestrator.tools.registry import ToolResult
 
 
 class _FakeWorker:
@@ -47,6 +49,7 @@ def test_orchestrator_runs_dependencies_and_passes_outputs() -> None:
     orch = Orchestrator(
         llm_client=FallbackLLMClient([mock_llm]),
         state_store=store,
+        config=OrchestratorConfig(enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.run(
@@ -94,7 +97,7 @@ def test_orchestrator_executes_parallel_up_to_max_2() -> None:
     orch = Orchestrator(
         llm_client=FallbackLLMClient([mock_llm]),
         state_store=store,
-        config=OrchestratorConfig(max_concurrency=2),
+        config=OrchestratorConfig(max_concurrency=2, enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.run("Parallel goal")
@@ -130,7 +133,7 @@ def test_orchestrator_retries_max_2_and_skips_dependents_on_failure() -> None:
     orch = Orchestrator(
         llm_client=FallbackLLMClient([mock_llm]),
         state_store=store,
-        config=OrchestratorConfig(max_task_retries=2),
+        config=OrchestratorConfig(max_task_retries=2, enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.run("Test failure propagation")
@@ -166,7 +169,7 @@ def test_orchestrator_enforces_task_timeout() -> None:
     orch = Orchestrator(
         llm_client=FallbackLLMClient([mock_llm]),
         state_store=store,
-        config=OrchestratorConfig(task_timeout_seconds=0.05, max_task_retries=1),
+        config=OrchestratorConfig(task_timeout_seconds=0.05, max_task_retries=1, enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.run("Timeout test")
@@ -208,6 +211,7 @@ def test_orchestrator_resumes_failed_and_skipped_tasks_keeping_completed(tmp_pat
     orch = Orchestrator(
         llm_client=FallbackLLMClient([MockProvider([], name="unused")]),
         state_store=store,
+        config=OrchestratorConfig(enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.resume("run-xyz")
@@ -253,6 +257,7 @@ def test_orchestrator_resumes_without_repeating_finished_tasks(tmp_path: Path) -
     orch = Orchestrator(
         llm_client=FallbackLLMClient([MockProvider([], name="unused")]),
         state_store=store,
+        config=OrchestratorConfig(enable_critic=False),
         worker_factory=make_worker,
     )
     run_record = orch.resume("run-abc")
@@ -260,4 +265,200 @@ def test_orchestrator_resumes_without_repeating_finished_tasks(tmp_path: Path) -
     assert run_record.status == "completed"
     assert ran_tasks == ["t2"]
     assert "cached-t1" in seen_prompts["t2"]
+    store.close()
+
+
+def test_orchestrator_critic_pass() -> None:
+    plan_json = json.dumps(
+        {"tasks": [{"id": "t1", "title": "Answer", "description": "Give 42"}]}
+    )
+    pass_json = json.dumps({"passed": True, "score": 10, "feedback": "Exact answer."})
+    mock_llm = MockProvider([plan_json, pass_json], name="mock")
+    store = SQLiteStateStore(":memory:")
+
+    orch = Orchestrator(
+        llm_client=FallbackLLMClient([mock_llm]),
+        state_store=store,
+        worker_factory=lambda t: _FakeWorker(
+            lambda p: AgentResult(output="42", status="completed")
+        ),
+    )
+    run_record = orch.run("Give 42")
+
+    reviews = store.get_critiques(run_record.id, task_id="t1")
+    assert run_record.status == "completed"
+    assert len(reviews) == 1
+    assert reviews[0].verdict == "pass"
+    assert reviews[0].score == 10
+    store.close()
+
+
+def test_orchestrator_critic_fail_then_pass() -> None:
+    plan_json = json.dumps(
+        {"tasks": [{"id": "t1", "title": "Draft", "description": "Write summary"}]}
+    )
+    fail_json = json.dumps({"passed": False, "score": 3, "feedback": "Include numbers."})
+    pass_json = json.dumps({"passed": True, "score": 9, "feedback": "Numbers included."})
+    mock_llm = MockProvider([plan_json, fail_json, pass_json], name="mock")
+    store = SQLiteStateStore(":memory:")
+    prompts: list[str] = []
+
+    def make_worker(task: TaskRecord) -> _FakeWorker:
+        def _run(prompt: str) -> AgentResult:
+            prompts.append(prompt)
+            out = "Draft v1" if len(prompts) == 1 else "Draft v2 with numbers"
+            return AgentResult(output=out, status="completed")
+
+        return _FakeWorker(_run)
+
+    orch = Orchestrator(
+        llm_client=FallbackLLMClient([mock_llm]),
+        state_store=store,
+        worker_factory=make_worker,
+    )
+    run_record = orch.run("Write summary")
+
+    tasks = {t.id: t for t in store.get_tasks(run_record.id)}
+    reviews = store.get_critiques(run_record.id, task_id="t1")
+    assert run_record.status == "completed"
+    assert tasks["t1"].attempt == 2
+    assert tasks["t1"].output == "Draft v2 with numbers"
+    assert len(prompts) == 2
+    assert "Include numbers." in prompts[1]
+    assert [r.verdict for r in reviews] == ["fail", "pass"]
+    store.close()
+
+
+def test_orchestrator_critic_fail_every_time_stops_after_2_retries() -> None:
+    plan_json = json.dumps(
+        {
+            "tasks": [
+                {"id": "t1", "title": "Bad", "description": "Always wrong"},
+                {"id": "t2", "title": "Next", "description": "Depends on t1", "depends_on": ["t1"]},
+            ]
+        }
+    )
+    fail_json = json.dumps({"passed": False, "score": 2, "feedback": "Still wrong."})
+    mock_llm = MockProvider([plan_json, fail_json, fail_json, fail_json], name="mock")
+    store = SQLiteStateStore(":memory:")
+    worker_runs = 0
+
+    def make_worker(task: TaskRecord) -> _FakeWorker:
+        def _run(prompt: str) -> AgentResult:
+            nonlocal worker_runs
+            worker_runs += 1
+            return AgentResult(output="bad output", status="completed")
+
+        return _FakeWorker(_run)
+
+    orch = Orchestrator(
+        llm_client=FallbackLLMClient([mock_llm]),
+        state_store=store,
+        worker_factory=make_worker,
+    )
+    run_record = orch.run("Fail critic")
+
+    tasks = {t.id: t for t in store.get_tasks(run_record.id)}
+    reviews = store.get_critiques(run_record.id, task_id="t1")
+    assert run_record.status == "failed"
+    assert worker_runs == 3  # 1 initial + 2 critic retries
+    assert tasks["t1"].status == "failed"
+    assert tasks["t2"].status == "skipped"
+    assert len(reviews) == 3
+    assert all(r.verdict == "fail" for r in reviews)
+    store.close()
+
+
+def test_orchestrator_no_critic_skips_reviews() -> None:
+    plan_json = json.dumps(
+        {"tasks": [{"id": "t1", "title": "Quick", "description": "Skip critic"}]}
+    )
+    mock_llm = MockProvider([plan_json], name="mock")
+    store = SQLiteStateStore(":memory:")
+
+    orch = Orchestrator(
+        llm_client=FallbackLLMClient([mock_llm]),
+        state_store=store,
+        config=OrchestratorConfig(enable_critic=False),
+        worker_factory=lambda t: _FakeWorker(
+            lambda p: AgentResult(output="done", status="completed")
+        ),
+    )
+    run_record = orch.run("Quick goal")
+
+    assert run_record.status == "completed"
+    assert store.get_critiques(run_record.id) == []
+    assert len(mock_llm.calls) == 1  # only planner called
+    store.close()
+
+
+def test_orchestrator_nudges_worker_when_file_task_skips_write_file(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    plan_json = json.dumps(
+        {
+            "tasks": [
+                {
+                    "id": "t1",
+                    "title": "Save file",
+                    "description": "Save the summary to eiffel.txt",
+                    "acceptance_criteria": "eiffel.txt exists",
+                }
+            ]
+        }
+    )
+    pass_json = json.dumps({"passed": True, "score": 9, "feedback": "Verified."})
+    mock_llm = MockProvider([plan_json, pass_json], name="mock")
+    store = SQLiteStateStore(":memory:")
+    prompts: list[str] = []
+
+    def make_worker(task: TaskRecord) -> _FakeWorker:
+        def _run(prompt: str) -> AgentResult:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                # Worker claims completion without calling write_file
+                return AgentResult(output="Saved to eiffel.txt!", status="completed")
+            # On retry, worker actually writes the file
+            (workspace / "eiffel.txt").write_text("330 meters", encoding="utf-8")
+            return AgentResult(
+                output="Saved eiffel.txt with 330 meters.",
+                status="completed",
+                steps=[
+                    AgentStep(
+                        step=1,
+                        tool_calls=[
+                            ToolCall(
+                                id="w1",
+                                name="write_file",
+                                arguments={"path": "eiffel.txt", "content": "330 meters"},
+                            )
+                        ],
+                        tool_results=[
+                            ToolResult(
+                                tool_name="write_file",
+                                ok=True,
+                                output="Wrote 10 characters to workspace/eiffel.txt",
+                            )
+                        ],
+                    )
+                ],
+            )
+
+        return _FakeWorker(_run)
+
+    orch = Orchestrator(
+        llm_client=FallbackLLMClient([mock_llm]),
+        state_store=store,
+        workspace_dir=workspace,
+        worker_factory=make_worker,
+    )
+    run_record = orch.run("Save eiffel.txt")
+
+    assert run_record.status == "completed"
+    assert len(prompts) == 2
+    assert "must call the write_file tool" in prompts[1]
+    # Critic prompt on attempt 2 includes real tool result and file verification
+    critic_prompt = mock_llm.calls[1].messages[-1].content
+    assert "Wrote 10 characters to workspace/eiffel.txt" in critic_prompt
+    assert "VERIFIED: workspace/eiffel.txt exists on disk (10 bytes)" in critic_prompt
     store.close()

@@ -8,7 +8,8 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 RunStatus = Literal["pending", "planning", "running", "completed", "failed", "cancelled"]
-TaskStatus = Literal["pending", "ready", "running", "completed", "failed", "skipped"]
+TaskStatus = Literal["pending", "ready", "running", "critiquing", "completed", "failed", "skipped"]
+CritiqueVerdict = Literal["pass", "fail", "not_reviewed"]
 
 
 class TaskSpec(BaseModel):
@@ -101,6 +102,38 @@ class OrchestratorConfig(BaseModel):
     task_timeout_seconds: float = Field(default=60.0, gt=0)
     max_task_retries: int = Field(default=2, ge=0, le=2)
     max_agent_steps: int = Field(default=8, ge=1)
+    enable_critic: bool = True
+    max_critic_retries: int = Field(default=2, ge=0, le=2)
+
+
+class CritiqueResult(BaseModel):
+    """Validated JSON review returned by the Critic agent."""
+
+    passed: bool
+    score: int = Field(..., ge=0, le=10)
+    feedback: str = Field(..., min_length=1)
+    verdict: CritiqueVerdict | None = None
+
+    @model_validator(mode="after")
+    def sync_verdict_and_score(self) -> CritiqueResult:
+        if self.verdict is None:
+            self.verdict = "pass" if self.passed else "fail"
+        if self.verdict != "not_reviewed" and self.score < 1:
+            raise ValueError("score must be between 1 and 10 for pass/fail reviews.")
+        return self
+
+
+class CritiqueRecord(BaseModel):
+    """Persisted critic review row stored in SQLite."""
+
+    id: int
+    run_id: str
+    task_id: str
+    attempt: int
+    verdict: CritiqueVerdict
+    score: int
+    feedback: str
+    created_at: str
 
 
 class TaskRecord(BaseModel):

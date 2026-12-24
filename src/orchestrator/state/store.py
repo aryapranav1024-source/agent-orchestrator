@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.core.models import (
+    CritiqueRecord,
+    CritiqueResult,
     OrchestratorConfig,
     RunRecord,
     RunStatus,
@@ -70,6 +72,18 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     result_json TEXT NOT NULL,
     status TEXT NOT NULL,
     duration_ms REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS critiques (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    feedback TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
@@ -278,13 +292,13 @@ class SQLiteStateStore:
         return self._row_to_task(row)
 
     def reset_interrupted_tasks(self, run_id: str) -> int:
-        """Reset ready, running, failed, and skipped tasks to pending while keeping completed ones."""
+        """Reset ready, running, critiquing, failed, and skipped tasks to pending while keeping completed ones."""
         with self._lock:
             cursor = self._conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'pending', attempt = 0, error = NULL, updated_at = ?
-                WHERE run_id = ? AND status IN ('ready', 'running', 'failed', 'skipped')
+                WHERE run_id = ? AND status IN ('ready', 'running', 'critiquing', 'failed', 'skipped')
                 """,
                 (_now_iso(), run_id),
             )
@@ -370,3 +384,41 @@ class SQLiteStateStore:
                     (run_id, task_id),
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def save_critique(
+        self,
+        run_id: str,
+        task_id: str,
+        attempt: int,
+        result: CritiqueResult,
+    ) -> CritiqueRecord:
+        verdict = result.verdict or ("pass" if result.passed else "fail")
+        now = _now_iso()
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO critiques (run_id, task_id, attempt, verdict, score, feedback, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, task_id, attempt, verdict, result.score, result.feedback, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM critiques WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return CritiqueRecord(**dict(row))
+
+    def get_critiques(self, run_id: str, task_id: str | None = None) -> list[CritiqueRecord]:
+        with self._lock:
+            if task_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM critiques WHERE run_id = ? ORDER BY id ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM critiques WHERE run_id = ? AND task_id = ? ORDER BY id ASC",
+                    (run_id, task_id),
+                ).fetchall()
+        return [CritiqueRecord(**dict(row)) for row in rows]

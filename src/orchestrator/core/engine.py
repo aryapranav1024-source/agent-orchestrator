@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from orchestrator.agents.base import BaseAgent
@@ -18,9 +19,11 @@ from orchestrator.core.models import (
 )
 from orchestrator.llm.base import LLMClient
 from orchestrator.state.store import SQLiteStateStore
+from orchestrator.tools.filesystem import DEFAULT_WORKSPACE_DIR
 from orchestrator.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
+    from orchestrator.agents.critic import Critic
     from orchestrator.agents.planner import Planner
 
 logger = logging.getLogger("orchestrator.core.engine")
@@ -60,12 +63,15 @@ class Orchestrator:
         tool_registry: ToolRegistry | None = None,
         state_store: SQLiteStateStore | None = None,
         planner: Planner | None = None,
+        critic: Critic | None = None,
+        workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
         config: OrchestratorConfig | None = None,
         worker_factory: WorkerFactory | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
         self.state_store = state_store or SQLiteStateStore()
+        self.workspace_dir = workspace_dir
         if planner is None:
             from orchestrator.agents.planner import Planner
 
@@ -73,6 +79,12 @@ class Orchestrator:
         else:
             self.planner = planner
         self.config = config or OrchestratorConfig()
+        if critic is None and self.config.enable_critic:
+            from orchestrator.agents.critic import Critic
+
+            self.critic: Critic | None = Critic(llm_client, workspace_dir=workspace_dir)
+        else:
+            self.critic = critic
         self._worker_factory = worker_factory or self._default_worker_factory
 
     def _default_worker_factory(self, task: TaskRecord) -> TaskRunner:
@@ -159,24 +171,25 @@ class Orchestrator:
         return self._execute_dag(run_id)
 
     def _run_task_with_retries(self, task: TaskRecord, dep_outputs: dict[str, str]) -> TaskRecord:
-        prompt = _build_task_prompt(task, dep_outputs)
+        base_prompt = _build_task_prompt(task, dep_outputs)
+        current_prompt = base_prompt
         self.state_store.log_message(
             task.run_id,
             task_id=task.id,
             agent_role=task.role,
             direction="user",
-            content=prompt,
+            content=base_prompt,
         )
 
-        max_attempts = task.max_retries + 1
-        start_attempt = task.attempt
+        max_worker_attempts = task.max_retries + 1
+        max_critic_attempts = self.config.max_critic_retries + 1
+        worker_failures = 0
+        critic_failures = 0
+        attempt_num = task.attempt
         last_error = ""
 
-        for offset in range(max_attempts):
-            attempt_num = start_attempt + offset + 1
-            if attempt_num > max_attempts:
-                break
-
+        while True:
+            attempt_num += 1
             self.state_store.update_task(
                 task.run_id,
                 task.id,
@@ -186,36 +199,48 @@ class Orchestrator:
 
             worker = self._worker_factory(task)
             with ThreadPoolExecutor(max_workers=1) as single_exec:
-                future = single_exec.submit(worker.run, prompt)
+                future = single_exec.submit(worker.run, current_prompt)
                 try:
                     result = future.result(timeout=self.config.task_timeout_seconds)
                 except FutureTimeoutError:
+                    worker_failures += 1
                     last_error = (
                         f"Task '{task.id}' timed out after {self.config.task_timeout_seconds}s."
                     )
                     logger.warning(
-                        "task_timeout run_id=%s task_id=%s attempt=%d/%d",
+                        "task_timeout run_id=%s task_id=%s attempt=%d failure=%d/%d",
                         task.run_id,
                         task.id,
                         attempt_num,
-                        max_attempts,
+                        worker_failures,
+                        max_worker_attempts,
                     )
+                    if worker_failures >= max_worker_attempts:
+                        break
                     continue
                 except Exception as exc:
+                    worker_failures += 1
                     last_error = f"Task '{task.id}' raised exception: {exc}"
                     logger.warning(
-                        "task_exception run_id=%s task_id=%s attempt=%d/%d error=%s",
+                        "task_exception run_id=%s task_id=%s attempt=%d failure=%d/%d error=%s",
                         task.run_id,
                         task.id,
                         attempt_num,
-                        max_attempts,
+                        worker_failures,
+                        max_worker_attempts,
                         exc,
                     )
+                    if worker_failures >= max_worker_attempts:
+                        break
                     continue
 
             self.state_store.add_tokens(task.run_id, result.total_tokens)
+            all_tool_calls = []
+            all_tool_results = []
             for step in result.steps:
                 for call, tool_result in zip(step.tool_calls, step.tool_results):
+                    all_tool_calls.append(call)
+                    all_tool_results.append(tool_result)
                     self.state_store.log_tool_call(
                         task.run_id,
                         task_id=task.id,
@@ -234,6 +259,79 @@ class Orchestrator:
                     content=result.output,
                     tokens=result.total_tokens,
                 )
+
+                from orchestrator.agents.critic import (
+                    extract_expected_files,
+                    has_successful_write,
+                )
+
+                expected_files = extract_expected_files(task)
+                missing_writes = [
+                    path
+                    for path in expected_files
+                    if not has_successful_write(all_tool_calls, all_tool_results, path)
+                ]
+                if missing_writes and worker_failures + 1 < max_worker_attempts:
+                    worker_failures += 1
+                    last_error = (
+                        "File task finished without a successful write_file tool call for: "
+                        + ", ".join(missing_writes)
+                    )
+                    logger.warning(
+                        "task_missing_file_write run_id=%s task_id=%s attempt=%d missing=%s",
+                        task.run_id,
+                        task.id,
+                        attempt_num,
+                        missing_writes,
+                    )
+                    current_prompt = (
+                        f"{base_prompt}\n\n"
+                        f"You finished without calling write_file successfully for: "
+                        f"{', '.join(missing_writes)}. "
+                        "You must call the write_file tool to save the file inside ./workspace "
+                        "before giving your final answer."
+                    )
+                    continue
+
+                if self.config.enable_critic and self.critic is not None:
+                    self.state_store.update_task(task.run_id, task.id, status="critiquing")
+                    critique = self.critic.review(
+                        task,
+                        result.output,
+                        tool_calls=all_tool_calls,
+                        tool_results=all_tool_results,
+                    )
+                    self.state_store.save_critique(
+                        task.run_id,
+                        task.id,
+                        attempt_num,
+                        critique,
+                    )
+                    logger.info(
+                        "task_critique run_id=%s task_id=%s attempt=%d verdict=%s score=%d",
+                        task.run_id,
+                        task.id,
+                        attempt_num,
+                        critique.verdict,
+                        critique.score,
+                    )
+
+                    if critique.verdict == "fail":
+                        critic_failures += 1
+                        last_error = (
+                            f"Critic rejected output (score {critique.score}/10): {critique.feedback}"
+                        )
+                        if critic_failures >= max_critic_attempts:
+                            break
+                        current_prompt = (
+                            f"{base_prompt}\n\n"
+                            f"Previous attempt was rejected by the critic "
+                            f"(score {critique.score}/10).\n"
+                            f"Feedback: {critique.feedback}\n"
+                            "Please address this feedback and redo the task completely."
+                        )
+                        continue
+
                 return self.state_store.update_task(
                     task.run_id,
                     task.id,
@@ -243,15 +341,19 @@ class Orchestrator:
                     error=None,
                 )
 
+            worker_failures += 1
             last_error = result.error or f"Task ended with status '{result.status}'."
             logger.warning(
-                "task_retry run_id=%s task_id=%s attempt=%d/%d error=%s",
+                "task_retry run_id=%s task_id=%s attempt=%d failure=%d/%d error=%s",
                 task.run_id,
                 task.id,
                 attempt_num,
-                max_attempts,
+                worker_failures,
+                max_worker_attempts,
                 last_error,
             )
+            if worker_failures >= max_worker_attempts:
+                break
 
         return self.state_store.update_task(
             task.run_id,

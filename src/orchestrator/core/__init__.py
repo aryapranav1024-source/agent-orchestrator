@@ -2,6 +2,9 @@
 
 from orchestrator.core.engine import Orchestrator, TaskRunner, WorkerFactory
 from orchestrator.core.models import (
+    CritiqueRecord,
+    CritiqueResult,
+    CritiqueVerdict,
     ExecutionPlan,
     OrchestratorConfig,
     RunRecord,
@@ -12,6 +15,9 @@ from orchestrator.core.models import (
 )
 
 __all__ = [
+    "CritiqueRecord",
+    "CritiqueResult",
+    "CritiqueVerdict",
     "ExecutionPlan",
     "Orchestrator",
     "OrchestratorConfig",
