@@ -1,0 +1,12 @@
+services:
+  orchestrator:
+    build: .
+    image: agent-orchestrator:local
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./workspace:/app/workspace
+    restart: unless-stopped
