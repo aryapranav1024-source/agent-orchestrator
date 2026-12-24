@@ -370,11 +370,17 @@
         for (const appr of detail.pending_approvals) {
           const box = el("div", "approval-box");
           const head = el("div", "task-head");
-          head.appendChild(el("strong", "", "Approval needed — write workspace/" + appr.file_path));
+          const label = appr.tool_name === "write_file"
+            ? "Approval needed — write workspace/" + appr.file_path
+            : "Approval needed — MCP tool " + appr.tool_name + " (" + appr.file_path + ")";
+          head.appendChild(el("strong", "", label));
           head.appendChild(badge("awaiting_approval"));
           box.appendChild(head);
 
-          box.appendChild(el("div", "meta", "Task: " + appr.task_id + " | Exact content to write:"));
+          const detailLabel = appr.tool_name === "write_file"
+            ? "Task: " + appr.task_id + " | Exact content to write:"
+            : "Task: " + appr.task_id + " | Exact tool arguments (JSON):";
+          box.appendChild(el("div", "meta", detailLabel));
           box.appendChild(el("pre", "plain", appr.content));
 
           const actions = el("div", "form-row");

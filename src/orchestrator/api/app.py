@@ -21,7 +21,7 @@ from orchestrator.core.engine import Orchestrator
 from orchestrator.core.models import OrchestratorConfig, RunRecord, TraceEventRecord
 from orchestrator.llm.client import create_default_client
 from orchestrator.state.store import SQLiteStateStore
-from orchestrator.tools import create_default_registry
+from orchestrator.tools import create_default_registry, register_mcp_tools
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_DB_PATH = Path("data/orchestrator.db")
@@ -45,6 +45,7 @@ def _default_orchestrator_factory(
 ) -> Orchestrator:
     llm_client = create_default_client()
     registry = create_default_registry(workspace_dir=DEFAULT_WORKSPACE_DIR)
+    register_mcp_tools(registry)
     return Orchestrator(
         llm_client=llm_client,
         tool_registry=registry,

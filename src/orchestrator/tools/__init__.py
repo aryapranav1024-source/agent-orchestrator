@@ -13,6 +13,15 @@ from orchestrator.tools.filesystem import (
     make_write_file_tool,
     resolve_workspace_path,
 )
+from orchestrator.tools.mcp_client import (
+    DEFAULT_MCP_CONFIG_PATH,
+    MCPConfig,
+    MCPServerConfig,
+    call_mcp_tool,
+    discover_mcp_tools,
+    load_mcp_config,
+    register_mcp_tools,
+)
 from orchestrator.tools.registry import Tool, ToolRegistry, ToolResult
 from orchestrator.tools.web_search import SearchFn, WebSearchArgs, make_web_search_tool
 
@@ -32,7 +41,10 @@ def create_default_registry(
 
 __all__ = [
     "CalculatorArgs",
+    "DEFAULT_MCP_CONFIG_PATH",
     "DEFAULT_WORKSPACE_DIR",
+    "MCPConfig",
+    "MCPServerConfig",
     "ReadFileArgs",
     "SearchFn",
     "Tool",
@@ -40,11 +52,15 @@ __all__ = [
     "ToolResult",
     "WebSearchArgs",
     "WriteFileArgs",
+    "call_mcp_tool",
     "create_default_registry",
+    "discover_mcp_tools",
+    "load_mcp_config",
     "make_calculator_tool",
     "make_read_file_tool",
     "make_web_search_tool",
     "make_write_file_tool",
+    "register_mcp_tools",
     "resolve_workspace_path",
     "safe_calculate",
 ]

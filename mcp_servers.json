@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "example": {
+      "command": "python",
+      "args": ["scripts/mcp_example_server.py"],
+      "safe_tools": [],
+      "enabled": true,
+      "timeout_seconds": 15.0
+    }
+  }
+}

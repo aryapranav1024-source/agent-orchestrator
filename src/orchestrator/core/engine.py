@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -118,15 +119,11 @@ class Orchestrator:
     def _build_task_registry(self, task: TaskRecord) -> ToolRegistry | None:
         if self.tool_registry is None:
             return None
-        if not self.config.require_write_approval:
-            return self.tool_registry
-        if self.tool_registry.get("write_file") is None:
-            return self.tool_registry
 
         def _approval_callback(rel_path: str, content: str) -> str | None:
             existing = self.state_store.get_approvals(task.run_id, task_id=task.id)
             for rec in existing:
-                if rec.file_path == rel_path and rec.content == content:
+                if rec.tool_name == "write_file" and rec.file_path == rel_path and rec.content == content:
                     if rec.status == "executed":
                         return f"Wrote {len(content)} characters to workspace/{rel_path}"
                     if rec.status == "rejected":
@@ -139,6 +136,7 @@ class Orchestrator:
                 task.id,
                 rel_path,
                 content,
+                tool_name="write_file",
             )
             self.state_store.log_trace(
                 task.run_id,
@@ -185,13 +183,129 @@ class Orchestrator:
 
             raise ApprovalRequiredError(approval.id, rel_path, content)
 
+        def _mcp_approval_callback(
+            namespaced_name: str,
+            target_label: str,
+            payload: dict[str, Any],
+        ) -> str | None:
+            content = json.dumps(payload, indent=2, sort_keys=True)
+            existing = self.state_store.get_approvals(task.run_id, task_id=task.id)
+            for rec in existing:
+                if (
+                    rec.tool_name == namespaced_name
+                    and rec.file_path == target_label
+                    and rec.content == content
+                ):
+                    if rec.status == "executed":
+                        calls = self.state_store.get_tool_calls(task.run_id, task_id=task.id)
+                        for call_row in reversed(calls):
+                            if call_row["tool_name"] == namespaced_name and call_row["status"] == "ok":
+                                try:
+                                    return str(json.loads(call_row["result_json"]).get("output", ""))
+                                except ValueError:
+                                    return ""
+                        return f"Approved MCP tool '{namespaced_name}' already executed."
+                    if rec.status == "rejected":
+                        raise ApprovalRejectedError(target_label)
+                    if rec.status == "pending" and self._interactive_approval is None:
+                        raise ApprovalRequiredError(rec.id, target_label, content)
+
+            approval = self.state_store.create_approval(
+                task.run_id,
+                task.id,
+                target_label,
+                content,
+                tool_name=namespaced_name,
+            )
+            self.state_store.log_trace(
+                task.run_id,
+                task_id=task.id,
+                event_type="approval",
+                name=namespaced_name,
+                status="pending",
+                summary=f"Approval #{approval.id} requested for {target_label}.",
+            )
+            if self._interactive_approval is not None:
+                appr_started = datetime.now(timezone.utc).isoformat()
+                appr_t0 = time.perf_counter()
+                approved = self._interactive_approval(f"{namespaced_name} ({target_label})", content)
+                appr_ms = (time.perf_counter() - appr_t0) * 1000.0
+                if not approved:
+                    self.state_store.decide_approval(approval.id, "rejected")
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="approval",
+                        name=namespaced_name,
+                        status="rejected",
+                        started_at=appr_started,
+                        duration_ms=appr_ms,
+                        summary=f"Approval #{approval.id} rejected for {target_label}.",
+                    )
+                    raise ApprovalRejectedError(target_label)
+                self.state_store.decide_approval(approval.id, "approved")
+                return None  # Proceed to execute the MCP tool handler now.
+
+            raise ApprovalRequiredError(approval.id, target_label, content)
+
+        from orchestrator.tools.mcp_client import MCPDynamicArgs, call_mcp_tool
+        from orchestrator.tools.registry import Tool
+
         task_registry = ToolRegistry()
         for tool in self.tool_registry.list_tools():
-            if tool.name == "write_file":
+            if tool.name == "write_file" and self.config.require_write_approval:
                 task_registry.register(
                     make_write_file_tool(
                         workspace_dir=self.workspace_dir,
                         approval_callback=_approval_callback,
+                    )
+                )
+            elif tool.is_mcp and tool.requires_approval and tool.metadata:
+                meta = tool.metadata
+
+                def _make_wrapped_mcp(
+                    t_name: str,
+                    t_meta: dict[str, Any],
+                ) -> Callable[[MCPDynamicArgs], str]:
+                    def _wrapped(args: MCPDynamicArgs) -> str:
+                        payload = args.model_dump()
+                        label = f"mcp:{t_meta['server_name']}/{t_meta['raw_tool_name']}"
+                        cached = _mcp_approval_callback(t_name, label, payload)
+                        if cached is not None:
+                            return cached
+                        from orchestrator.tools.mcp_client import MCPServerConfig
+
+                        cfg = MCPServerConfig.model_validate(t_meta["server_config"])
+                        output = call_mcp_tool(cfg, str(t_meta["raw_tool_name"]), payload)
+                        # Mark the approved interactive MCP call as executed.
+                        for rec in reversed(
+                            self.state_store.get_approvals(task.run_id, task_id=task.id)
+                        ):
+                            if rec.tool_name == t_name and rec.status == "approved":
+                                self.state_store.decide_approval(rec.id, "executed")
+                                self.state_store.log_trace(
+                                    task.run_id,
+                                    task_id=task.id,
+                                    event_type="approval",
+                                    name=t_name,
+                                    status="executed",
+                                    summary=f"Approval #{rec.id} executed {label}.",
+                                )
+                                break
+                        return output
+
+                    return _wrapped
+
+                task_registry.register(
+                    Tool(
+                        name=tool.name,
+                        description=tool.description,
+                        args_model=MCPDynamicArgs,
+                        handler=_make_wrapped_mcp(tool.name, meta),
+                        parameters_schema_override=tool.parameters_schema_override,
+                        requires_approval=True,
+                        is_mcp=True,
+                        metadata=meta,
                     )
                 )
             else:
@@ -293,31 +407,83 @@ class Orchestrator:
             raise ValueError(f"Approval '{approval_id}' is already '{approval.status}'.")
 
         self.state_store.decide_approval(approval_id, "approved")
-        target = resolve_workspace_path(approval.file_path, self.workspace_dir)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(approval.content, encoding="utf-8")
-        self.state_store.decide_approval(approval_id, "executed")
-        self.state_store.log_trace(
-            run_id,
-            task_id=approval.task_id,
-            event_type="approval",
-            name="write_file",
-            status="executed",
-            summary=(
-                f"Approval #{approval_id} approved and wrote workspace/{approval.file_path} "
-                f"({len(approval.content)} chars)."
-            ),
-        )
+        if approval.tool_name == "write_file":
+            target = resolve_workspace_path(approval.file_path, self.workspace_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(approval.content, encoding="utf-8")
+            self.state_store.decide_approval(approval_id, "executed")
+            write_msg = f"Wrote {len(approval.content)} characters to workspace/{approval.file_path}"
+            self.state_store.log_trace(
+                run_id,
+                task_id=approval.task_id,
+                event_type="approval",
+                name="write_file",
+                status="executed",
+                summary=(
+                    f"Approval #{approval_id} approved and wrote workspace/{approval.file_path} "
+                    f"({len(approval.content)} chars)."
+                ),
+            )
+            self.state_store.log_tool_call(
+                run_id,
+                task_id=approval.task_id,
+                tool_name="write_file",
+                args={"path": approval.file_path, "content": approval.content},
+                result=write_msg,
+                status="ok",
+            )
+        else:
+            tool = self.tool_registry.get(approval.tool_name) if self.tool_registry else None
+            if tool is None or not tool.metadata:
+                raise RuntimeError(f"MCP tool '{approval.tool_name}' is not registered.")
+            from orchestrator.tools.mcp_client import MCPServerConfig, call_mcp_tool
 
-        write_msg = f"Wrote {len(approval.content)} characters to workspace/{approval.file_path}"
-        self.state_store.log_tool_call(
-            run_id,
-            task_id=approval.task_id,
-            tool_name="write_file",
-            args={"path": approval.file_path, "content": approval.content},
-            result=write_msg,
-            status="ok",
-        )
+            cfg = MCPServerConfig.model_validate(tool.metadata["server_config"])
+            args_payload = json.loads(approval.content)
+            t0 = time.perf_counter()
+            try:
+                mcp_output = call_mcp_tool(cfg, str(tool.metadata["raw_tool_name"]), args_payload)
+                dur_ms = (time.perf_counter() - t0) * 1000.0
+                self.state_store.decide_approval(approval_id, "executed")
+                self.state_store.log_tool_call(
+                    run_id,
+                    task_id=approval.task_id,
+                    tool_name=approval.tool_name,
+                    args=args_payload,
+                    result=mcp_output,
+                    status="ok",
+                    duration_ms=dur_ms,
+                )
+                self.state_store.log_trace(
+                    run_id,
+                    task_id=approval.task_id,
+                    event_type="approval",
+                    name=approval.tool_name,
+                    status="executed",
+                    duration_ms=dur_ms,
+                    summary=f"Approval #{approval_id} executed {approval.file_path}: {mcp_output[:200]}",
+                )
+            except Exception as exc:
+                dur_ms = (time.perf_counter() - t0) * 1000.0
+                self.state_store.decide_approval(approval_id, "executed")
+                self.state_store.log_tool_call(
+                    run_id,
+                    task_id=approval.task_id,
+                    tool_name=approval.tool_name,
+                    args=args_payload,
+                    result=str(exc),
+                    status="error",
+                    duration_ms=dur_ms,
+                )
+                self.state_store.log_trace(
+                    run_id,
+                    task_id=approval.task_id,
+                    event_type="approval",
+                    name=approval.tool_name,
+                    status="error",
+                    duration_ms=dur_ms,
+                    summary=f"Approval #{approval_id} MCP tool failed: {exc}",
+                )
         self.state_store.update_task(
             run_id,
             approval.task_id,
@@ -515,6 +681,8 @@ class Orchestrator:
                     status="executed",
                 )
                 for appr in executed_approvals:
+                    if appr.tool_name != "write_file":
+                        continue
                     if not has_successful_write(all_tool_calls, all_tool_results, appr.file_path):
                         all_tool_calls.append(
                             ToolCall(

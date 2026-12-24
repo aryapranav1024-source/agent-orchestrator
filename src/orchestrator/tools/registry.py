@@ -34,13 +34,22 @@ class Tool:
     description: str
     args_model: type[BaseModel]
     handler: Callable[[Any], str]
+    parameters_schema_override: dict[str, Any] | None = None
+    requires_approval: bool = False
+    is_mcp: bool = False
+    metadata: dict[str, Any] | None = None
 
     def to_definition(self) -> ToolDefinition:
         """Convert this tool into an LLM-facing ToolDefinition schema."""
+        schema = (
+            self.parameters_schema_override
+            if self.parameters_schema_override is not None
+            else self.args_model.model_json_schema()
+        )
         return ToolDefinition(
             name=self.name,
             description=self.description,
-            parameters_schema=self.args_model.model_json_schema(),
+            parameters_schema=schema,
         )
 
 

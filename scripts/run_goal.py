@@ -20,7 +20,7 @@ if str(SRC) not in sys.path:
 from orchestrator.core import Orchestrator, OrchestratorConfig
 from orchestrator.llm import create_default_client
 from orchestrator.state import SQLiteStateStore
-from orchestrator.tools import create_default_registry
+from orchestrator.tools import create_default_registry, register_mcp_tools
 
 
 def main() -> None:
@@ -63,6 +63,7 @@ def main() -> None:
     llm_client = create_default_client(env_path=ROOT / ".env")
     workspace_dir = ROOT / "workspace"
     registry = create_default_registry(workspace_dir=workspace_dir)
+    register_mcp_tools(registry, config_path=ROOT / "mcp_servers.json")
     config = OrchestratorConfig(
         max_concurrency=max(1, args.concurrency),
         task_timeout_seconds=args.timeout,
