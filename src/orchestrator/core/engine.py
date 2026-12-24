@@ -105,10 +105,12 @@ class Orchestrator:
         *,
         run_id: str | None = None,
         on_run_created: Callable[[str], None] | None = None,
+        existing_run: bool = False,
     ) -> RunRecord:
-        """Create a new run, plan its task DAG, execute it, and persist every transition."""
+        """Create (or execute an existing pending) run, plan its task DAG, execute it, and persist every transition."""
         rid = run_id or uuid.uuid4().hex[:12]
-        self.state_store.create_run(rid, goal, config=self.config, status="pending")
+        if not existing_run:
+            self.state_store.create_run(rid, goal, config=self.config, status="pending")
         if on_run_created is not None:
             on_run_created(rid)
 

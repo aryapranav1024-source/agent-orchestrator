@@ -7,6 +7,6 @@ Update this checklist after each task.
 - [x] 3. Agent and tools
 - [x] 4. Orchestrator
 - [x] 5. Critic
-- [ ] 6. API and dashboard
+- [x] 6. API and dashboard
 - [ ] 7. Extras
 - [ ] 8. README and evaluation

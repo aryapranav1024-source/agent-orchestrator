@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Orchestrator</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --border: #dcdfe4;
+      --text: #1c2128;
+      --muted: #59636e;
+      --accent: #0969da;
+      --ok-bg: #dafbe1;
+      --ok-fg: #116329;
+      --warn-bg: #fff8c5;
+      --warn-fg: #7d4e00;
+      --err-bg: #ffebe9;
+      --err-fg: #a40e26;
+      --skip-bg: #eaeef2;
+      --skip-fg: #57606a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    .meta { color: var(--muted); font-size: 12px; }
+    main {
+      max-width: 1120px;
+      margin: 20px auto;
+      padding: 0 16px 40px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 16px;
+    }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    textarea {
+      width: 100%;
+      min-height: 84px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+      resize: vertical;
+    }
+    .form-row {
+      margin-top: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 14px;
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    button.secondary {
+      background: #f0f2f5;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .s-completed, .s-pass { background: var(--ok-bg); color: var(--ok-fg); }
+    .s-running, .s-planning, .s-ready, .s-critiquing, .s-pending { background: var(--warn-bg); color: var(--warn-fg); }
+    .s-failed, .s-fail { background: var(--err-bg); color: var(--err-fg); }
+    .s-skipped, .s-not_reviewed, .s-cancelled { background: var(--skip-bg); color: var(--skip-fg); }
+    .run-item {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .run-item.active { border-color: var(--accent); background: #f0f7ff; }
+    .run-goal { font-size: 13px; font-weight: 600; margin: 4px 0; word-break: break-word; }
+    .task-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .task-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .plain {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #f6f8fa;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin: 6px 0 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    .review {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-left: 3px solid var(--border);
+      background: #fafbfc;
+      font-size: 12px;
+    }
+    .error-msg { color: var(--err-fg); font-size: 12px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Agent Orchestrator</h1>
+    <span class="meta" id="refresh-status">Auto-refresh: every 3s</span>
+  </header>
+
+  <main>
+    <section>
+      <div class="card">
+        <h2>Start a Run</h2>
+        <form id="goal-form">
+          <textarea id="goal-input" placeholder="Describe your goal..." required></textarea>
+          <div class="form-row">
+            <label class="meta">
+              <input type="checkbox" id="critic-toggle" checked>
+              Enable critic
+            </label>
+            <button type="submit" id="run-btn">Run Goal</button>
+          </div>
+          <div id="form-error" class="error-msg"></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>Runs</h2>
+        <div id="runs-list" class="meta">No runs yet.</div>
+      </div>
+    </section>
+
+    <section>
+      <div class="card">
+        <h2>Run Details</h2>
+        <div id="run-detail" class="meta">Select a run to inspect its tasks, reviews, and output.</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    let selectedRunId = null;
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function clear(node) {
+      while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    function badge(statusText) {
+      return el("span", "badge s-" + statusText, statusText);
+    }
+
+    function formatDuration(sec) {
+      if (typeof sec !== "number" || Number.isNaN(sec)) return "0.0s";
+      return sec.toFixed(1) + "s";
+    }
+
+    async function fetchJson(url, options) {
+      const resp = await fetch(url, options);
+      if (!resp.ok) {
+        let detail = "HTTP " + resp.status;
+        try {
+          const data = await resp.json();
+          if (data && data.detail) detail = data.detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      return resp.json();
+    }
+
+    async function resumeRun(runId) {
+      const errNode = document.getElementById("form-error");
+      errNode.textContent = "";
+      try {
+        await fetchJson("/runs/" + encodeURIComponent(runId) + "/resume", { method: "POST" });
+        selectedRunId = runId;
+        await refresh();
+      } catch (err) {
+        errNode.textContent = err.message;
+      }
+    }
+
+    function renderRuns(runs) {
+      const list = document.getElementById("runs-list");
+      clear(list);
+      if (!runs.length) {
+        list.textContent = "No runs yet.";
+        return;
+      }
+      if (!selectedRunId || !runs.some((r) => r.id === selectedRunId)) {
+        selectedRunId = runs[0].id;
+      }
+
+      for (const run of runs) {
+        const item = el("div", "run-item" + (run.id === selectedRunId ? " active" : ""));
+        item.addEventListener("click", () => {
+          selectedRunId = run.id;
+          refresh();
+        });
+
+        const top = el("div", "form-row");
+        top.style.marginTop = "0";
+        top.appendChild(el("span", "meta", run.id));
+        top.appendChild(badge(run.status));
+        item.appendChild(top);
+
+        item.appendChild(el("div", "run-goal", run.goal));
+
+        const info = el(
+          "div",
+          "meta",
+          run.task_count + " tasks | " + formatDuration(run.duration_seconds) + " | " + run.total_tokens + " tokens"
+        );
+        item.appendChild(info);
+
+        if (run.status === "failed" || run.status === "cancelled") {
+          const btn = el("button", "secondary", "Resume");
+          btn.style.marginTop = "6px";
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            resumeRun(run.id);
+          });
+          item.appendChild(btn);
+        }
+
+        list.appendChild(item);
+      }
+    }
+
+    function renderRunDetail(detail) {
+      const container = document.getElementById("run-detail");
+      clear(container);
+
+      const header = el("div", "task-head");
+      const title = el("strong", "", detail.id + " — ");
+      title.appendChild(el("span", "", detail.goal));
+      header.appendChild(title);
+      header.appendChild(badge(detail.status));
+      container.appendChild(header);
+
+      const stats = el(
+        "div",
+        "meta",
+        "Time: " + formatDuration(detail.duration_seconds) +
+        " | Tokens: " + detail.total_tokens +
+        " | Critic: " + (detail.enable_critic ? "on" : "off")
+      );
+      stats.style.margin = "6px 0 12px";
+      container.appendChild(stats);
+
+      if (detail.status === "failed" || detail.status === "cancelled") {
+        const resumeBtn = el("button", "secondary", "Resume Run");
+        resumeBtn.style.marginBottom = "12px";
+        resumeBtn.addEventListener("click", () => resumeRun(detail.id));
+        container.appendChild(resumeBtn);
+      }
+
+      const tasksHeading = el("h2", "", "Tasks (" + detail.tasks.length + ")");
+      container.appendChild(tasksHeading);
+
+      if (!detail.tasks.length) {
+        container.appendChild(el("div", "meta", "Waiting for planner..."));
+      }
+
+      for (const task of detail.tasks) {
+        const card = el("div", "task-card");
+        const head = el("div", "task-head");
+        head.appendChild(el("strong", "", task.id + ": " + task.title));
+        head.appendChild(badge(task.status));
+        card.appendChild(head);
+
+        const deps = task.depends_on && task.depends_on.length ? task.depends_on.join(", ") : "none";
+        const metaLine = el(
+          "div",
+          "meta",
+          "Role: " + task.role +
+          " | Dependencies: " + deps +
+          " | Attempts: " + task.attempt +
+          " | Time: " + formatDuration(task.duration_seconds)
+        );
+        metaLine.style.marginTop = "4px";
+        card.appendChild(metaLine);
+
+        if (task.output) {
+          card.appendChild(el("pre", "plain", task.output));
+        }
+        if (task.error) {
+          card.appendChild(el("pre", "plain", "ERROR: " + task.error));
+        }
+
+        if (task.critiques && task.critiques.length) {
+          for (const review of task.critiques) {
+            const box = el("div", "review");
+            box.appendChild(el("strong", "", "Critic attempt " + review.attempt + ": "));
+            box.appendChild(badge(review.verdict));
+            box.appendChild(el("span", "", " (" + review.score + "/10) — " + review.feedback));
+            card.appendChild(box);
+          }
+        }
+
+        container.appendChild(card);
+      }
+
+      if (detail.final_output) {
+        const finalHeading = el("h2", "", "Final Result");
+        finalHeading.style.marginTop = "14px";
+        container.appendChild(finalHeading);
+        container.appendChild(el("pre", "plain", detail.final_output));
+      }
+    }
+
+    async function refresh() {
+      const statusEl = document.getElementById("refresh-status");
+      try {
+        const runs = await fetchJson("/runs");
+        renderRuns(runs);
+        if (selectedRunId) {
+          const detail = await fetchJson("/runs/" + encodeURIComponent(selectedRunId));
+          renderRunDetail(detail);
+        }
+        statusEl.textContent = "Updated " + new Date().toLocaleTimeString() + " (every 3s)";
+      } catch (err) {
+        statusEl.textContent = "Refresh failed: " + err.message;
+      }
+    }
+
+    document.getElementById("goal-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("goal-input");
+      const toggle = document.getElementById("critic-toggle");
+      const btn = document.getElementById("run-btn");
+      const errNode = document.getElementById("form-error");
+      const goal = input.value.trim();
+      if (!goal) return;
+
+      btn.disabled = true;
+      errNode.textContent = "";
+      try {
+        const created = await fetchJson("/runs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            goal: goal,
+            enable_critic: toggle.checked
+          })
+        });
+        input.value = "";
+        selectedRunId = created.id;
+        await refresh();
+      } catch (err) {
+        errNode.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

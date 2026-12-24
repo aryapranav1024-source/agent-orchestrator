@@ -171,6 +171,14 @@ class SQLiteStateStore:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return self._row_to_run(row) if row is not None else None
 
+    def list_runs(self, limit: int = 50) -> list[RunRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_run(row) for row in rows]
+
     def update_run(
         self,
         run_id: str,
