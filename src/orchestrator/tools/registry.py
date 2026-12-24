@@ -91,6 +91,10 @@ class ToolRegistry:
         try:
             output = tool.handler(validated)
         except Exception as exc:
+            from orchestrator.tools.filesystem import ApprovalControlError
+
+            if isinstance(exc, ApprovalControlError):
+                raise
             return ToolResult(
                 tool_name=name,
                 ok=False,

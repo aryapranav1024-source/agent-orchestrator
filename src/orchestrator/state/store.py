@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.core.models import (
+    ApprovalRecord,
+    ApprovalStatus,
     CritiqueRecord,
     CritiqueResult,
     OrchestratorConfig,
@@ -18,6 +20,9 @@ from orchestrator.core.models import (
     TaskRecord,
     TaskSpec,
     TaskStatus,
+    TraceEventRecord,
+    TraceEventType,
+    redact_secrets,
 )
 
 SCHEMA_SQL = """
@@ -84,6 +89,34 @@ CREATE TABLE IF NOT EXISTS critiques (
     verdict TEXT NOT NULL,
     score INTEGER NOT NULL,
     feedback TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL DEFAULT 'write_file',
+    file_path TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT,
+    event_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    duration_ms REAL NOT NULL DEFAULT 0.0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
@@ -430,3 +463,134 @@ class SQLiteStateStore:
                     (run_id, task_id),
                 ).fetchall()
         return [CritiqueRecord(**dict(row)) for row in rows]
+
+    def create_approval(
+        self,
+        run_id: str,
+        task_id: str,
+        file_path: str,
+        content: str,
+        *,
+        tool_name: str = "write_file",
+    ) -> ApprovalRecord:
+        now = _now_iso()
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO approvals (run_id, task_id, tool_name, file_path, content, status, created_at, decided_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)
+                """,
+                (run_id, task_id, tool_name, file_path, content, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM approvals WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return ApprovalRecord(**dict(row))
+
+    def get_approval(self, approval_id: int) -> ApprovalRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        return ApprovalRecord(**dict(row)) if row is not None else None
+
+    def get_approvals(
+        self,
+        run_id: str,
+        *,
+        task_id: str | None = None,
+        status: ApprovalStatus | None = None,
+    ) -> list[ApprovalRecord]:
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM approvals WHERE {where_sql} ORDER BY id ASC",
+                tuple(params),
+            ).fetchall()
+        return [ApprovalRecord(**dict(row)) for row in rows]
+
+    def decide_approval(self, approval_id: int, decision: ApprovalStatus) -> ApprovalRecord:
+        now = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
+                (decision, now, approval_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Approval '{approval_id}' not found.")
+        return ApprovalRecord(**dict(row))
+
+    def log_trace(
+        self,
+        run_id: str,
+        *,
+        task_id: str | None = None,
+        event_type: TraceEventType,
+        name: str,
+        status: str,
+        started_at: str | None = None,
+        duration_ms: float = 0.0,
+        tokens: int = 0,
+        summary: str = "",
+    ) -> TraceEventRecord:
+        now = _now_iso()
+        safe_name = redact_secrets(name)[:200]
+        safe_summary = redact_secrets(summary)[:1000]
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO traces (
+                    run_id, task_id, event_type, name, status,
+                    started_at, duration_ms, tokens, summary, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    task_id,
+                    event_type,
+                    safe_name,
+                    status,
+                    started_at or now,
+                    round(max(0.0, duration_ms), 2),
+                    max(0, int(tokens)),
+                    safe_summary,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM traces WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return TraceEventRecord(**dict(row))
+
+    def get_traces(self, run_id: str, task_id: str | None = None) -> list[TraceEventRecord]:
+        with self._lock:
+            if task_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM traces WHERE run_id = ? ORDER BY started_at ASC, id ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM traces WHERE run_id = ? AND task_id = ? ORDER BY started_at ASC, id ASC",
+                    (run_id, task_id),
+                ).fetchall()
+        return [TraceEventRecord(**dict(row)) for row in rows]

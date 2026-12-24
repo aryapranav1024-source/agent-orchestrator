@@ -2,6 +2,8 @@
 
 from orchestrator.core.engine import Orchestrator, TaskRunner, WorkerFactory
 from orchestrator.core.models import (
+    ApprovalRecord,
+    ApprovalStatus,
     CritiqueRecord,
     CritiqueResult,
     CritiqueVerdict,
@@ -12,9 +14,14 @@ from orchestrator.core.models import (
     TaskRecord,
     TaskSpec,
     TaskStatus,
+    TraceEventRecord,
+    TraceEventType,
+    redact_secrets,
 )
 
 __all__ = [
+    "ApprovalRecord",
+    "ApprovalStatus",
     "CritiqueRecord",
     "CritiqueResult",
     "CritiqueVerdict",
@@ -27,5 +34,8 @@ __all__ = [
     "TaskRunner",
     "TaskSpec",
     "TaskStatus",
+    "TraceEventRecord",
+    "TraceEventType",
     "WorkerFactory",
+    "redact_secrets",
 ]

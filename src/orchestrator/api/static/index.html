@@ -101,9 +101,36 @@
       text-transform: uppercase;
     }
     .s-completed, .s-pass { background: var(--ok-bg); color: var(--ok-fg); }
-    .s-running, .s-planning, .s-ready, .s-critiquing, .s-pending { background: var(--warn-bg); color: var(--warn-fg); }
+    .s-running, .s-planning, .s-ready, .s-critiquing, .s-pending, .s-awaiting_approval { background: var(--warn-bg); color: var(--warn-fg); }
     .s-failed, .s-fail { background: var(--err-bg); color: var(--err-fg); }
     .s-skipped, .s-not_reviewed, .s-cancelled { background: var(--skip-bg); color: var(--skip-fg); }
+    .s-ok, .s-executed { background: var(--ok-bg); color: var(--ok-fg); }
+    .s-error, .s-rejected, .s-timeout { background: var(--err-bg); color: var(--err-fg); }
+    .s-retrying, .s-critic_retry { background: var(--warn-bg); color: var(--warn-fg); }
+    .trace-row {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      background: #fafbfc;
+    }
+    .trace-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .trace-type {
+      background: #eaeef2;
+      color: #24292f;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
     .run-item {
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -143,6 +170,25 @@
       border-left: 3px solid var(--border);
       background: #fafbfc;
       font-size: 12px;
+    }
+    button.danger {
+      background: var(--err-fg);
+      color: #fff;
+      padding: 4px 12px;
+      font-size: 12px;
+    }
+    button.approve {
+      background: var(--ok-fg);
+      color: #fff;
+      padding: 4px 12px;
+      font-size: 12px;
+    }
+    .approval-box {
+      border: 1px solid #d4a72c;
+      background: #fffbeb;
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
     }
     .error-msg { color: var(--err-fg); font-size: 12px; margin-top: 6px; }
   </style>
@@ -222,6 +268,23 @@
       return resp.json();
     }
 
+    async function decideApproval(runId, approvalId, action) {
+      const errNode = document.getElementById("form-error");
+      errNode.textContent = "";
+      try {
+        await fetchJson(
+          "/runs/" + encodeURIComponent(runId) +
+          "/approvals/" + encodeURIComponent(approvalId) +
+          "/" + action,
+          { method: "POST" }
+        );
+        selectedRunId = runId;
+        await refresh();
+      } catch (err) {
+        errNode.textContent = err.message;
+      }
+    }
+
     async function resumeRun(runId) {
       const errNode = document.getElementById("form-error");
       errNode.textContent = "";
@@ -263,7 +326,8 @@
         const info = el(
           "div",
           "meta",
-          run.task_count + " tasks | " + formatDuration(run.duration_seconds) + " | " + run.total_tokens + " tokens"
+          run.task_count + " tasks | " + formatDuration(run.duration_seconds) + " | " + run.total_tokens + " tokens" +
+          (run.pending_approval_count ? " | " + run.pending_approval_count + " approval pending" : "")
         );
         item.appendChild(info);
 
@@ -301,6 +365,31 @@
       );
       stats.style.margin = "6px 0 12px";
       container.appendChild(stats);
+
+      if (detail.pending_approvals && detail.pending_approvals.length) {
+        for (const appr of detail.pending_approvals) {
+          const box = el("div", "approval-box");
+          const head = el("div", "task-head");
+          head.appendChild(el("strong", "", "Approval needed — write workspace/" + appr.file_path));
+          head.appendChild(badge("awaiting_approval"));
+          box.appendChild(head);
+
+          box.appendChild(el("div", "meta", "Task: " + appr.task_id + " | Exact content to write:"));
+          box.appendChild(el("pre", "plain", appr.content));
+
+          const actions = el("div", "form-row");
+          actions.style.justifyContent = "flex-start";
+          const approveBtn = el("button", "approve", "Approve");
+          approveBtn.addEventListener("click", () => decideApproval(detail.id, appr.id, "approve"));
+          const rejectBtn = el("button", "danger", "Reject");
+          rejectBtn.addEventListener("click", () => decideApproval(detail.id, appr.id, "reject"));
+          actions.appendChild(approveBtn);
+          actions.appendChild(rejectBtn);
+          box.appendChild(actions);
+
+          container.appendChild(box);
+        }
+      }
 
       if (detail.status === "failed" || detail.status === "cancelled") {
         const resumeBtn = el("button", "secondary", "Resume Run");
@@ -360,6 +449,42 @@
         finalHeading.style.marginTop = "14px";
         container.appendChild(finalHeading);
         container.appendChild(el("pre", "plain", detail.final_output));
+      }
+
+      if (detail.traces && detail.traces.length) {
+        const traceHeading = el("h2", "", "Timeline (" + detail.traces.length + ")");
+        traceHeading.style.marginTop = "16px";
+        container.appendChild(traceHeading);
+
+        for (const ev of detail.traces) {
+          const row = el("div", "trace-row");
+          const head = el("div", "trace-head");
+          const left = el("div", "");
+          left.appendChild(el("span", "trace-type", ev.event_type));
+          left.appendChild(el("strong", "", " " + ev.name));
+          if (ev.task_id) left.appendChild(el("span", "meta", " [" + ev.task_id + "]"));
+          head.appendChild(left);
+
+          const right = el("div", "");
+          right.appendChild(badge(ev.status));
+          const durText = ev.duration_ms >= 1000
+            ? (ev.duration_ms / 1000).toFixed(2) + "s"
+            : ev.duration_ms.toFixed(0) + "ms";
+          const metaParts = [durText];
+          if (ev.tokens) metaParts.push(ev.tokens + " tok");
+          right.appendChild(el("span", "meta", " " + metaParts.join(" | ")));
+          head.appendChild(right);
+          row.appendChild(head);
+
+          const ts = new Date(ev.started_at);
+          const timeStr = Number.isNaN(ts.getTime()) ? ev.started_at : ts.toLocaleTimeString();
+          row.appendChild(el("div", "meta", "Started: " + timeStr));
+
+          if (ev.summary) {
+            row.appendChild(el("pre", "plain", ev.summary));
+          }
+          container.appendChild(row);
+        }
       }
     }
 

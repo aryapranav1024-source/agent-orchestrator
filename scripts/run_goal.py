@@ -69,12 +69,27 @@ def main() -> None:
         max_task_retries=2,
         enable_critic=not args.no_critic,
     )
+    def _prompt_approval(rel_path: str, content: str) -> bool:
+        print("\n=== File Write Approval Required ===")
+        print(f"Path: workspace/{rel_path}")
+        print("--- Content ---")
+        print(content)
+        print("---------------")
+        while True:
+            answer = input("Approve this file write? [y/n]: ").strip().lower()
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("n", "no"):
+                return False
+            print("Please enter y or n.")
+
     orchestrator = Orchestrator(
         llm_client=llm_client,
         tool_registry=registry,
         state_store=store,
         workspace_dir=workspace_dir,
         config=config,
+        interactive_approval=_prompt_approval,
     )
 
     if args.resume:

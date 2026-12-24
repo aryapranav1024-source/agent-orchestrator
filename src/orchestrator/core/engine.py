@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from orchestrator.agents.base import BaseAgent
 from orchestrator.agents.models import AgentResult
@@ -18,8 +20,15 @@ from orchestrator.core.models import (
     TaskRecord,
 )
 from orchestrator.llm.base import LLMClient
+from orchestrator.llm.client import bind_trace_callback
 from orchestrator.state.store import SQLiteStateStore
-from orchestrator.tools.filesystem import DEFAULT_WORKSPACE_DIR
+from orchestrator.tools.filesystem import (
+    DEFAULT_WORKSPACE_DIR,
+    ApprovalRejectedError,
+    ApprovalRequiredError,
+    make_write_file_tool,
+    resolve_workspace_path,
+)
 from orchestrator.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
@@ -37,6 +46,7 @@ class TaskRunner(Protocol):
 
 
 WorkerFactory = Callable[[TaskRecord], TaskRunner]
+InteractiveApprovalFn = Callable[[str, str], bool]
 
 
 def _build_task_prompt(task: TaskRecord, dep_outputs: dict[str, str]) -> str:
@@ -67,6 +77,7 @@ class Orchestrator:
         workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
         config: OrchestratorConfig | None = None,
         worker_factory: WorkerFactory | None = None,
+        interactive_approval: InteractiveApprovalFn | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -86,6 +97,106 @@ class Orchestrator:
         else:
             self.critic = critic
         self._worker_factory = worker_factory or self._default_worker_factory
+        self._interactive_approval = interactive_approval
+
+    def _trace_callback(self, run_id: str, task_id: str | None) -> Callable[[dict[str, Any]], None]:
+        def _record(event: dict[str, Any]) -> None:
+            self.state_store.log_trace(
+                run_id,
+                task_id=task_id,
+                event_type=event["event_type"],
+                name=event.get("name", "llm"),
+                status=event.get("status", "ok"),
+                started_at=event.get("started_at"),
+                duration_ms=float(event.get("duration_ms", 0.0)),
+                tokens=int(event.get("tokens", 0)),
+                summary=str(event.get("summary", "")),
+            )
+
+        return _record
+
+    def _build_task_registry(self, task: TaskRecord) -> ToolRegistry | None:
+        if self.tool_registry is None:
+            return None
+        if not self.config.require_write_approval:
+            return self.tool_registry
+        if self.tool_registry.get("write_file") is None:
+            return self.tool_registry
+
+        def _approval_callback(rel_path: str, content: str) -> str | None:
+            existing = self.state_store.get_approvals(task.run_id, task_id=task.id)
+            for rec in existing:
+                if rec.file_path == rel_path and rec.content == content:
+                    if rec.status == "executed":
+                        return f"Wrote {len(content)} characters to workspace/{rel_path}"
+                    if rec.status == "rejected":
+                        raise ApprovalRejectedError(rel_path)
+                    if rec.status == "pending" and self._interactive_approval is None:
+                        raise ApprovalRequiredError(rec.id, rel_path, content)
+
+            approval = self.state_store.create_approval(
+                task.run_id,
+                task.id,
+                rel_path,
+                content,
+            )
+            self.state_store.log_trace(
+                task.run_id,
+                task_id=task.id,
+                event_type="approval",
+                name="write_file",
+                status="pending",
+                summary=f"Approval #{approval.id} requested for workspace/{rel_path} ({len(content)} chars).",
+            )
+            if self._interactive_approval is not None:
+                appr_started = datetime.now(timezone.utc).isoformat()
+                appr_t0 = time.perf_counter()
+                approved = self._interactive_approval(rel_path, content)
+                appr_ms = (time.perf_counter() - appr_t0) * 1000.0
+                if not approved:
+                    self.state_store.decide_approval(approval.id, "rejected")
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="approval",
+                        name="write_file",
+                        status="rejected",
+                        started_at=appr_started,
+                        duration_ms=appr_ms,
+                        summary=f"Approval #{approval.id} rejected for workspace/{rel_path}.",
+                    )
+                    raise ApprovalRejectedError(rel_path)
+                self.state_store.decide_approval(approval.id, "approved")
+                target = resolve_workspace_path(rel_path, self.workspace_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                self.state_store.decide_approval(approval.id, "executed")
+                self.state_store.log_trace(
+                    task.run_id,
+                    task_id=task.id,
+                    event_type="approval",
+                    name="write_file",
+                    status="executed",
+                    started_at=appr_started,
+                    duration_ms=appr_ms,
+                    summary=f"Approval #{approval.id} approved and wrote workspace/{rel_path} ({len(content)} chars).",
+                )
+                return f"Wrote {len(content)} characters to workspace/{rel_path}"
+
+            raise ApprovalRequiredError(approval.id, rel_path, content)
+
+        task_registry = ToolRegistry()
+        for tool in self.tool_registry.list_tools():
+            if tool.name == "write_file":
+                task_registry.register(
+                    make_write_file_tool(
+                        workspace_dir=self.workspace_dir,
+                        approval_callback=_approval_callback,
+                    )
+                )
+            else:
+                task_registry.register(tool)
+        return task_registry
 
     def _default_worker_factory(self, task: TaskRecord) -> TaskRunner:
         return BaseAgent(
@@ -95,7 +206,7 @@ class Orchestrator:
                 "Use available tools when needed and return a concise, complete result."
             ),
             llm_client=self.llm_client,
-            tool_registry=self.tool_registry,
+            tool_registry=self._build_task_registry(task),
             max_steps=self.config.max_agent_steps,
         )
 
@@ -124,7 +235,8 @@ class Orchestrator:
 
         self.state_store.update_run(rid, status="planning")
         try:
-            plan = self.planner.plan(goal)
+            with bind_trace_callback(self._trace_callback(rid, None)):
+                plan = self.planner.plan(goal)
         except Exception as exc:
             logger.error("run_planning_failed run_id=%s error=%s", rid, exc)
             return self.state_store.update_run(
@@ -172,6 +284,76 @@ class Orchestrator:
         self.state_store.update_run(run_id, status="running")
         return self._execute_dag(run_id)
 
+    def approve_write(self, run_id: str, approval_id: int) -> RunRecord:
+        """Approve a pending file write, write exact stored content, and resume the run."""
+        approval = self.state_store.get_approval(approval_id)
+        if approval is None or approval.run_id != run_id:
+            raise KeyError(f"Approval '{approval_id}' not found for run '{run_id}'.")
+        if approval.status != "pending":
+            raise ValueError(f"Approval '{approval_id}' is already '{approval.status}'.")
+
+        self.state_store.decide_approval(approval_id, "approved")
+        target = resolve_workspace_path(approval.file_path, self.workspace_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(approval.content, encoding="utf-8")
+        self.state_store.decide_approval(approval_id, "executed")
+        self.state_store.log_trace(
+            run_id,
+            task_id=approval.task_id,
+            event_type="approval",
+            name="write_file",
+            status="executed",
+            summary=(
+                f"Approval #{approval_id} approved and wrote workspace/{approval.file_path} "
+                f"({len(approval.content)} chars)."
+            ),
+        )
+
+        write_msg = f"Wrote {len(approval.content)} characters to workspace/{approval.file_path}"
+        self.state_store.log_tool_call(
+            run_id,
+            task_id=approval.task_id,
+            tool_name="write_file",
+            args={"path": approval.file_path, "content": approval.content},
+            result=write_msg,
+            status="ok",
+        )
+        self.state_store.update_task(
+            run_id,
+            approval.task_id,
+            status="pending",
+            error=None,
+        )
+        return self.resume(run_id)
+
+    def reject_write(self, run_id: str, approval_id: int) -> RunRecord:
+        """Reject a pending file write, fail the task without retrying, and skip dependents."""
+        approval = self.state_store.get_approval(approval_id)
+        if approval is None or approval.run_id != run_id:
+            raise KeyError(f"Approval '{approval_id}' not found for run '{run_id}'.")
+        if approval.status != "pending":
+            raise ValueError(f"Approval '{approval_id}' is already '{approval.status}'.")
+
+        self.state_store.decide_approval(approval_id, "rejected")
+        self.state_store.log_trace(
+            run_id,
+            task_id=approval.task_id,
+            event_type="approval",
+            name="write_file",
+            status="rejected",
+            summary=f"Approval #{approval_id} rejected for workspace/{approval.file_path}.",
+        )
+        self.state_store.update_task(
+            run_id,
+            approval.task_id,
+            status="failed",
+            error=f"File write rejected by user: workspace/{approval.file_path}",
+        )
+        tasks_by_id = {t.id: t for t in self.state_store.get_tasks(run_id)}
+        self._propagate_skips(run_id, tasks_by_id)
+        self.state_store.update_run(run_id, status="running")
+        return self._execute_dag(run_id)
+
     def _run_task_with_retries(self, task: TaskRecord, dep_outputs: dict[str, str]) -> TaskRecord:
         base_prompt = _build_task_prompt(task, dep_outputs)
         current_prompt = base_prompt
@@ -200,14 +382,29 @@ class Orchestrator:
             )
 
             worker = self._worker_factory(task)
+            cb = self._trace_callback(task.run_id, task.id)
+
+            def _run_bound(prompt_text: str) -> AgentResult:
+                with bind_trace_callback(cb):
+                    return worker.run(prompt_text)
+
             with ThreadPoolExecutor(max_workers=1) as single_exec:
-                future = single_exec.submit(worker.run, current_prompt)
+                future = single_exec.submit(_run_bound, current_prompt)
                 try:
                     result = future.result(timeout=self.config.task_timeout_seconds)
                 except FutureTimeoutError:
                     worker_failures += 1
                     last_error = (
                         f"Task '{task.id}' timed out after {self.config.task_timeout_seconds}s."
+                    )
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="retry",
+                        name=f"task:{task.id}",
+                        status="timeout",
+                        duration_ms=self.config.task_timeout_seconds * 1000.0,
+                        summary=f"attempt={attempt_num} {last_error}",
                     )
                     logger.warning(
                         "task_timeout run_id=%s task_id=%s attempt=%d failure=%d/%d",
@@ -223,6 +420,14 @@ class Orchestrator:
                 except Exception as exc:
                     worker_failures += 1
                     last_error = f"Task '{task.id}' raised exception: {exc}"
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="retry",
+                        name=f"task:{task.id}",
+                        status="error",
+                        summary=f"attempt={attempt_num} {last_error}",
+                    )
                     logger.warning(
                         "task_exception run_id=%s task_id=%s attempt=%d failure=%d/%d error=%s",
                         task.run_id,
@@ -240,17 +445,52 @@ class Orchestrator:
             all_tool_calls = []
             all_tool_results = []
             for step in result.steps:
-                for call, tool_result in zip(step.tool_calls, step.tool_results):
+                for idx, (call, tool_result) in enumerate(zip(step.tool_calls, step.tool_results)):
+                    dur_ms = (
+                        step.tool_durations_ms[idx]
+                        if idx < len(step.tool_durations_ms)
+                        else 0.0
+                    )
                     all_tool_calls.append(call)
                     all_tool_results.append(tool_result)
+                    t_status = "ok" if tool_result.ok else "error"
+                    t_text = tool_result.output if tool_result.ok else (tool_result.error or "")
                     self.state_store.log_tool_call(
                         task.run_id,
                         task_id=task.id,
                         tool_name=call.name,
                         args=call.arguments,
-                        result=tool_result.output if tool_result.ok else (tool_result.error or ""),
-                        status="ok" if tool_result.ok else "error",
+                        result=t_text,
+                        status=t_status,
+                        duration_ms=dur_ms,
                     )
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="tool_call",
+                        name=call.name,
+                        status=t_status,
+                        duration_ms=dur_ms,
+                        summary=t_text[:300],
+                    )
+
+            if result.status == "awaiting_approval":
+                return self.state_store.update_task(
+                    task.run_id,
+                    task.id,
+                    status="awaiting_approval",
+                    attempt=attempt_num,
+                    error=result.error,
+                )
+
+            if result.status == "rejected":
+                return self.state_store.update_task(
+                    task.run_id,
+                    task.id,
+                    status="failed",
+                    attempt=attempt_num,
+                    error=result.error or "File write rejected by user.",
+                )
 
             if result.status == "completed":
                 self.state_store.log_message(
@@ -266,6 +506,33 @@ class Orchestrator:
                     extract_expected_files,
                     has_successful_write,
                 )
+                from orchestrator.llm.models import ToolCall
+                from orchestrator.tools.registry import ToolResult
+
+                executed_approvals = self.state_store.get_approvals(
+                    task.run_id,
+                    task_id=task.id,
+                    status="executed",
+                )
+                for appr in executed_approvals:
+                    if not has_successful_write(all_tool_calls, all_tool_results, appr.file_path):
+                        all_tool_calls.append(
+                            ToolCall(
+                                id=f"approval-{appr.id}",
+                                name="write_file",
+                                arguments={"path": appr.file_path, "content": appr.content},
+                            )
+                        )
+                        all_tool_results.append(
+                            ToolResult(
+                                tool_name="write_file",
+                                ok=True,
+                                output=(
+                                    f"Wrote {len(appr.content)} characters to "
+                                    f"workspace/{appr.file_path} (approved)"
+                                ),
+                            )
+                        )
 
                 expected_files = extract_expected_files(task)
                 missing_writes = [
@@ -297,17 +564,31 @@ class Orchestrator:
 
                 if self.config.enable_critic and self.critic is not None:
                     self.state_store.update_task(task.run_id, task.id, status="critiquing")
-                    critique = self.critic.review(
-                        task,
-                        result.output,
-                        tool_calls=all_tool_calls,
-                        tool_results=all_tool_results,
-                    )
+                    critic_started = datetime.now(timezone.utc).isoformat()
+                    critic_t0 = time.perf_counter()
+                    with bind_trace_callback(self._trace_callback(task.run_id, task.id)):
+                        critique = self.critic.review(
+                            task,
+                            result.output,
+                            tool_calls=all_tool_calls,
+                            tool_results=all_tool_results,
+                        )
+                    critic_ms = (time.perf_counter() - critic_t0) * 1000.0
                     self.state_store.save_critique(
                         task.run_id,
                         task.id,
                         attempt_num,
                         critique,
+                    )
+                    self.state_store.log_trace(
+                        task.run_id,
+                        task_id=task.id,
+                        event_type="critic_review",
+                        name="critic",
+                        status=critique.verdict or ("pass" if critique.passed else "fail"),
+                        started_at=critic_started,
+                        duration_ms=critic_ms,
+                        summary=f"attempt={attempt_num} score={critique.score}/10 — {critique.feedback}",
                     )
                     logger.info(
                         "task_critique run_id=%s task_id=%s attempt=%d verdict=%s score=%d",
@@ -325,6 +606,14 @@ class Orchestrator:
                         )
                         if critic_failures >= max_critic_attempts:
                             break
+                        self.state_store.log_trace(
+                            task.run_id,
+                            task_id=task.id,
+                            event_type="retry",
+                            name=f"task:{task.id}",
+                            status="critic_retry",
+                            summary=f"attempt={attempt_num} critic rejected ({critique.score}/10): {critique.feedback}",
+                        )
                         current_prompt = (
                             f"{base_prompt}\n\n"
                             f"Previous attempt was rejected by the critic "
@@ -423,6 +712,12 @@ class Orchestrator:
                     tasks_by_id[tid] = future.result()
 
         final_tasks = self.state_store.get_tasks(run_id)
+        awaiting_tasks = [t for t in final_tasks if t.status == "awaiting_approval"]
+        if awaiting_tasks:
+            return self.state_store.update_run(
+                run_id,
+                status="awaiting_approval",
+            )
         failed_tasks = [t for t in final_tasks if t.status == "failed"]
         if failed_tasks:
             summary_lines = [

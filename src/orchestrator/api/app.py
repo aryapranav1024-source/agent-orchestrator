@@ -18,7 +18,7 @@ from orchestrator.api.schemas import (
     TaskDetailResponse,
 )
 from orchestrator.core.engine import Orchestrator
-from orchestrator.core.models import OrchestratorConfig, RunRecord
+from orchestrator.core.models import OrchestratorConfig, RunRecord, TraceEventRecord
 from orchestrator.llm.client import create_default_client
 from orchestrator.state.store import SQLiteStateStore
 from orchestrator.tools import create_default_registry
@@ -54,7 +54,11 @@ def _default_orchestrator_factory(
     )
 
 
-def _to_summary(run: RunRecord, task_count: int) -> RunSummaryResponse:
+def _to_summary(
+    run: RunRecord,
+    task_count: int,
+    pending_approval_count: int = 0,
+) -> RunSummaryResponse:
     active = run.status in ("pending", "planning", "running")
     return RunSummaryResponse(
         id=run.id,
@@ -62,6 +66,7 @@ def _to_summary(run: RunRecord, task_count: int) -> RunSummaryResponse:
         status=run.status,
         total_tokens=run.total_tokens,
         task_count=task_count,
+        pending_approval_count=pending_approval_count,
         duration_seconds=_duration_seconds(run.created_at, run.updated_at, active=active),
         created_at=run.created_at,
         updated_at=run.updated_at,
@@ -129,7 +134,14 @@ def create_app(
     def list_runs(limit: int = 50) -> list[RunSummaryResponse]:
         bounded = max(1, min(limit, 200))
         runs = store.list_runs(limit=bounded)
-        return [_to_summary(run, task_count=len(store.get_tasks(run.id))) for run in runs]
+        return [
+            _to_summary(
+                run,
+                task_count=len(store.get_tasks(run.id)),
+                pending_approval_count=len(store.get_approvals(run.id, status="pending")),
+            )
+            for run in runs
+        ]
 
     @app.get("/runs/{run_id}", response_model=RunDetailResponse)
     def get_run(run_id: str) -> RunDetailResponse:
@@ -182,6 +194,71 @@ def create_app(
             created_at=run.created_at,
             updated_at=run.updated_at,
             tasks=task_details,
+            pending_approvals=store.get_approvals(run_id, status="pending"),
+            traces=store.get_traces(run_id),
+        )
+
+    @app.get("/runs/{run_id}/traces", response_model=list[TraceEventRecord])
+    def get_run_traces(run_id: str, task_id: str | None = None) -> list[TraceEventRecord]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        return store.get_traces(run_id, task_id=task_id)
+
+    @app.post(
+        "/runs/{run_id}/approvals/{approval_id}/approve",
+        response_model=RunSummaryResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    def approve_write(run_id: str, approval_id: int) -> RunSummaryResponse:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        approval = store.get_approval(approval_id)
+        if approval is None or approval.run_id != run_id:
+            raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found.")
+        if approval.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Approval '{approval_id}' is already '{approval.status}'.",
+            )
+
+        def _execute() -> None:
+            try:
+                orch = factory(store, run.config)
+                orch.approve_write(run_id, approval_id)
+            except Exception as exc:
+                store.update_run(run_id, status="failed", final_output=f"Approval failed: {exc}")
+
+        _spawn_background(run_id, _execute)
+        return _to_summary(
+            run,
+            task_count=len(store.get_tasks(run_id)),
+            pending_approval_count=max(0, len(store.get_approvals(run_id, status="pending")) - 1),
+        )
+
+    @app.post(
+        "/runs/{run_id}/approvals/{approval_id}/reject",
+        response_model=RunSummaryResponse,
+    )
+    def reject_write(run_id: str, approval_id: int) -> RunSummaryResponse:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        approval = store.get_approval(approval_id)
+        if approval is None or approval.run_id != run_id:
+            raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found.")
+        if approval.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Approval '{approval_id}' is already '{approval.status}'.",
+            )
+
+        orch = factory(store, run.config)
+        updated_run = orch.reject_write(run_id, approval_id)
+        return _to_summary(
+            updated_run,
+            task_count=len(store.get_tasks(run_id)),
+            pending_approval_count=len(store.get_approvals(run_id, status="pending")),
         )
 
     @app.post(

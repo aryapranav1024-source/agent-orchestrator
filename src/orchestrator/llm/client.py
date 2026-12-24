@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,24 @@ from orchestrator.llm.models import (
 )
 
 logger = logging.getLogger("orchestrator.llm.client")
+
+TraceEventCallback = Callable[[dict[str, Any]], None]
+_TRACE_CONTEXT = threading.local()
+
+
+@contextmanager
+def bind_trace_callback(callback: TraceEventCallback | None) -> Iterator[None]:
+    """Bind a trace event callback to the current thread for the duration of a block."""
+    previous = getattr(_TRACE_CONTEXT, "callback", None)
+    _TRACE_CONTEXT.callback = callback
+    try:
+        yield
+    finally:
+        _TRACE_CONTEXT.callback = previous
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)
@@ -64,6 +85,7 @@ class FallbackLLMClient:
         retry_config: RetryConfig | None = None,
         token_logger: TokenLogger | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        on_event: TraceEventCallback | None = None,
     ) -> None:
         if not providers:
             raise ValueError("FallbackLLMClient requires at least one provider.")
@@ -71,6 +93,16 @@ class FallbackLLMClient:
         self.retry_config = retry_config or RetryConfig()
         self.token_logger = token_logger or TokenLogger()
         self._sleep = sleep_fn
+        self._on_event = on_event
+
+    def _emit_event(self, event: dict[str, Any]) -> None:
+        callback = getattr(_TRACE_CONTEXT, "callback", None) or self._on_event
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception:
+            logger.debug("Trace event callback failed.", exc_info=True)
 
     def generate(
         self,
@@ -85,7 +117,22 @@ class FallbackLLMClient:
 
         for provider_index, provider in enumerate(self.providers):
             fallback_used = provider_index > 0
+            if fallback_used:
+                prev_provider = self.providers[provider_index - 1].name
+                self._emit_event(
+                    {
+                        "event_type": "fallback",
+                        "name": f"{prev_provider} -> {provider.name}",
+                        "status": "ok",
+                        "started_at": _utc_now_iso(),
+                        "duration_ms": 0.0,
+                        "tokens": 0,
+                        "summary": f"Falling back from {prev_provider} to {provider.name} ({provider.model}).",
+                    }
+                )
             for attempt in range(1, self.retry_config.max_retries + 2):
+                call_started_at = _utc_now_iso()
+                call_start = time.perf_counter()
                 try:
                     response = provider.generate(
                         messages,
@@ -94,18 +141,50 @@ class FallbackLLMClient:
                         json_mode=json_mode,
                         tools=tools,
                     )
+                    call_ms = (time.perf_counter() - call_start) * 1000.0
+                    total_tokens = response.usage.total_tokens or (
+                        response.usage.prompt_tokens + response.usage.completion_tokens
+                    )
                     self.token_logger.record(
                         response,
                         attempt=attempt,
                         fallback_used=fallback_used,
                     )
+                    self._emit_event(
+                        {
+                            "event_type": "model_call",
+                            "name": f"{response.provider}/{response.model}",
+                            "status": "ok",
+                            "started_at": call_started_at,
+                            "duration_ms": response.latency_ms or call_ms,
+                            "tokens": total_tokens,
+                            "summary": (
+                                f"attempt={attempt} fallback={fallback_used} "
+                                f"prompt={response.usage.prompt_tokens} "
+                                f"completion={response.usage.completion_tokens} "
+                                f"tool_calls={len(response.tool_calls)}"
+                            ),
+                        }
+                    )
                     return response
                 except LLMRateLimitError as exc:
+                    call_ms = (time.perf_counter() - call_start) * 1000.0
                     errors.append((provider.name, exc))
                     delay = (
                         min(exc.retry_after, self.retry_config.max_retry_after)
                         if exc.retry_after is not None
                         else self.retry_config.compute_delay(1)
+                    )
+                    self._emit_event(
+                        {
+                            "event_type": "model_call",
+                            "name": f"{provider.name}/{provider.model}",
+                            "status": "error",
+                            "started_at": call_started_at,
+                            "duration_ms": call_ms,
+                            "tokens": 0,
+                            "summary": f"attempt={attempt} rate_limited (429): {exc}",
+                        }
                     )
                     logger.warning(
                         "llm_rate_limited provider=%s delay=%.2fs fallback=True error=%s",
@@ -117,10 +196,33 @@ class FallbackLLMClient:
                         self._sleep(delay)
                     break
                 except LLMProviderError as exc:
+                    call_ms = (time.perf_counter() - call_start) * 1000.0
                     errors.append((provider.name, exc))
+                    self._emit_event(
+                        {
+                            "event_type": "model_call",
+                            "name": f"{provider.name}/{provider.model}",
+                            "status": "error",
+                            "started_at": call_started_at,
+                            "duration_ms": call_ms,
+                            "tokens": 0,
+                            "summary": f"attempt={attempt} error: {exc}",
+                        }
+                    )
                     can_retry = exc.retryable and attempt <= self.retry_config.max_retries
                     if can_retry:
                         delay = self.retry_config.compute_delay(attempt)
+                        self._emit_event(
+                            {
+                                "event_type": "retry",
+                                "name": f"{provider.name}/{provider.model}",
+                                "status": "retrying",
+                                "started_at": _utc_now_iso(),
+                                "duration_ms": delay * 1000.0,
+                                "tokens": 0,
+                                "summary": f"LLM retry attempt={attempt} delay={delay:.2f}s: {exc}",
+                            }
+                        )
                         logger.warning(
                             "llm_retry provider=%s attempt=%d delay=%.2fs error=%s",
                             provider.name,

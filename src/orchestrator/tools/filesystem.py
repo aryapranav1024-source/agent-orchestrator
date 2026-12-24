@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -9,6 +10,31 @@ from pydantic import BaseModel, Field
 from orchestrator.tools.registry import Tool
 
 DEFAULT_WORKSPACE_DIR = Path("workspace")
+
+
+class ApprovalControlError(RuntimeError):
+    """Base exception for human approval control flow (not swallowed as a tool error)."""
+
+
+class ApprovalRequiredError(ApprovalControlError):
+    """Raised when a file write pauses waiting for human approval."""
+
+    def __init__(self, approval_id: int, file_path: str, content: str) -> None:
+        super().__init__(f"Approval #{approval_id} required to write workspace/{file_path}.")
+        self.approval_id = approval_id
+        self.file_path = file_path
+        self.content = content
+
+
+class ApprovalRejectedError(ApprovalControlError):
+    """Raised when a human rejects a pending file write."""
+
+    def __init__(self, file_path: str) -> None:
+        super().__init__(f"File write rejected by user: workspace/{file_path}")
+        self.file_path = file_path
+
+
+WriteApprovalCallback = Callable[[str, str], str | None]
 
 
 class ReadFileArgs(BaseModel):
@@ -59,17 +85,25 @@ def make_read_file_tool(workspace_dir: Path = DEFAULT_WORKSPACE_DIR) -> Tool:
     )
 
 
-def make_write_file_tool(workspace_dir: Path = DEFAULT_WORKSPACE_DIR) -> Tool:
-    """Create a write_file Tool restricted to workspace_dir."""
+def make_write_file_tool(
+    workspace_dir: Path = DEFAULT_WORKSPACE_DIR,
+    *,
+    approval_callback: WriteApprovalCallback | None = None,
+) -> Tool:
+    """Create a write_file Tool restricted to workspace_dir with optional approval gate."""
 
     def _run(args: WriteFileArgs) -> str:
         target = resolve_workspace_path(args.path, workspace_dir)
         if target == workspace_dir.resolve():
             raise ValueError("Cannot overwrite the workspace root directory.")
+        rel = target.relative_to(workspace_dir.resolve()).as_posix()
+        if approval_callback is not None:
+            cached_result = approval_callback(rel, args.content)
+            if cached_result is not None:
+                return cached_result
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(args.content, encoding="utf-8")
-        rel = target.relative_to(workspace_dir.resolve())
-        return f"Wrote {len(args.content)} characters to workspace/{rel.as_posix()}"
+        return f"Wrote {len(args.content)} characters to workspace/{rel}"
 
     return Tool(
         name="write_file",

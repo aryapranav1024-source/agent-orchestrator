@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from orchestrator.agents.models import AgentResult, AgentStep
 from orchestrator.llm.base import LLMClient
 from orchestrator.llm.models import Message
@@ -80,7 +82,9 @@ class BaseAgent:
             )
 
             step_results: list[ToolResult] = []
+            step_durations: list[float] = []
             for call in response.tool_calls:
+                tool_start = time.perf_counter()
                 if self.tool_registry is None:
                     result = ToolResult(
                         tool_name=call.name,
@@ -88,7 +92,56 @@ class BaseAgent:
                         error=f"No tool registry configured to run '{call.name}'.",
                     )
                 else:
-                    result = self.tool_registry.execute(call.name, call.arguments)
+                    from orchestrator.tools.filesystem import (
+                        ApprovalRejectedError,
+                        ApprovalRequiredError,
+                    )
+
+                    try:
+                        result = self.tool_registry.execute(call.name, call.arguments)
+                    except ApprovalRequiredError as exc:
+                        steps.append(
+                            AgentStep(
+                                step=step_num,
+                                thought=response.content,
+                                tool_calls=[call],
+                                tool_results=step_results,
+                                tool_durations_ms=step_durations,
+                            )
+                        )
+                        return AgentResult(
+                            output="",
+                            status="awaiting_approval",
+                            steps=steps,
+                            total_tokens=total_tokens,
+                            error=str(exc),
+                            pending_approval_id=exc.approval_id,
+                        )
+                    except ApprovalRejectedError as exc:
+                        elapsed_ms = (time.perf_counter() - tool_start) * 1000.0
+                        steps.append(
+                            AgentStep(
+                                step=step_num,
+                                thought=response.content,
+                                tool_calls=[call],
+                                tool_results=[
+                                    ToolResult(
+                                        tool_name=call.name,
+                                        ok=False,
+                                        error=str(exc),
+                                    )
+                                ],
+                                tool_durations_ms=[elapsed_ms],
+                            )
+                        )
+                        return AgentResult(
+                            output="",
+                            status="rejected",
+                            steps=steps,
+                            total_tokens=total_tokens,
+                            error=str(exc),
+                        )
+                step_durations.append((time.perf_counter() - tool_start) * 1000.0)
                 step_results.append(result)
                 messages.append(
                     Message(
@@ -105,6 +158,7 @@ class BaseAgent:
                     thought=response.content,
                     tool_calls=list(response.tool_calls),
                     tool_results=step_results,
+                    tool_durations_ms=step_durations,
                 )
             )
 

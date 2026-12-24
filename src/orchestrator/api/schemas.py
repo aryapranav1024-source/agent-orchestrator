@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from orchestrator.core.models import CritiqueRecord, RunStatus, TaskStatus
+from orchestrator.core.models import (
+    ApprovalRecord,
+    CritiqueRecord,
+    RunStatus,
+    TaskStatus,
+    TraceEventRecord,
+)
 
 
 class CreateRunRequest(BaseModel):
@@ -24,6 +30,7 @@ class RunSummaryResponse(BaseModel):
     status: RunStatus
     total_tokens: int
     task_count: int
+    pending_approval_count: int = 0
     duration_seconds: float
     created_at: str
     updated_at: str
@@ -61,3 +68,5 @@ class RunDetailResponse(BaseModel):
     created_at: str
     updated_at: str
     tasks: list[TaskDetailResponse] = Field(default_factory=list)
+    pending_approvals: list[ApprovalRecord] = Field(default_factory=list)
+    traces: list[TraceEventRecord] = Field(default_factory=list)

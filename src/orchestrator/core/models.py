@@ -3,13 +3,62 @@
 from __future__ import annotations
 
 from collections import deque
+import os
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-RunStatus = Literal["pending", "planning", "running", "completed", "failed", "cancelled"]
-TaskStatus = Literal["pending", "ready", "running", "critiquing", "completed", "failed", "skipped"]
+RunStatus = Literal[
+    "pending", "planning", "running", "awaiting_approval", "completed", "failed", "cancelled"
+]
+TaskStatus = Literal[
+    "pending", "ready", "running", "awaiting_approval", "critiquing", "completed", "failed", "skipped"
+]
 CritiqueVerdict = Literal["pass", "fail", "not_reviewed"]
+ApprovalStatus = Literal["pending", "approved", "rejected", "executed"]
+TraceEventType = Literal[
+    "model_call", "tool_call", "retry", "fallback", "critic_review", "approval"
+]
+
+_SECRET_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE),
+    re.compile(r"(x-goog-api-key[:=]\s*)[A-Za-z0-9._\-+/=]+", re.IGNORECASE),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{12,}\b"),
+    re.compile(r"\bgsk_[0-9A-Za-z\-_]{12,}\b"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API keys and auth tokens so they are never persisted in trace logs."""
+    if not text:
+        return text
+    cleaned = text
+    for env_name in ("GEMINI_API_KEY", "GROQ_API_KEY"):
+        secret = os.getenv(env_name, "").strip()
+        if secret and len(secret) >= 6:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _SECRET_PATTERNS[0].sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", cleaned)
+    for pattern in _SECRET_PATTERNS[2:]:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+class TraceEventRecord(BaseModel):
+    """Persisted timeline event for model calls, tools, retries, fallbacks, reviews, and approvals."""
+
+    id: int
+    run_id: str
+    task_id: str | None = None
+    event_type: TraceEventType
+    name: str
+    status: str
+    started_at: str
+    duration_ms: float = 0.0
+    tokens: int = 0
+    summary: str = ""
+    created_at: str
 
 
 class TaskSpec(BaseModel):
@@ -104,6 +153,21 @@ class OrchestratorConfig(BaseModel):
     max_agent_steps: int = Field(default=8, ge=1)
     enable_critic: bool = True
     max_critic_retries: int = Field(default=2, ge=0, le=2)
+    require_write_approval: bool = True
+
+
+class ApprovalRecord(BaseModel):
+    """Persisted human approval request for a file write."""
+
+    id: int
+    run_id: str
+    task_id: str
+    tool_name: str = "write_file"
+    file_path: str
+    content: str
+    status: ApprovalStatus = "pending"
+    created_at: str
+    decided_at: str | None = None
 
 
 class CritiqueResult(BaseModel):

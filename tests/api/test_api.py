@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -12,8 +13,10 @@ from orchestrator.api.app import create_app
 from orchestrator.core.engine import Orchestrator
 from orchestrator.core.models import OrchestratorConfig, TaskRecord, TaskSpec
 from orchestrator.llm.client import FallbackLLMClient
-from orchestrator.llm.mock import MockProvider
+from orchestrator.llm.mock import MockProvider, make_tool_call_response
+from orchestrator.llm.models import ToolCall
 from orchestrator.state.store import SQLiteStateStore
+from orchestrator.tools import create_default_registry
 
 
 class _FakeWorker:
@@ -45,6 +48,7 @@ def test_health_and_dashboard_html() -> None:
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
     assert "Agent Orchestrator" in page.text
+    assert "Timeline" in page.text
     # Ensure model output is rendered strictly as plain text (no innerHTML).
     assert "innerHTML" not in page.text
     assert "textContent" in page.text
@@ -100,6 +104,12 @@ def test_start_list_and_get_run_with_critic_reviews() -> None:
     assert runs_list[0]["id"] == run_id
     assert runs_list[0]["task_count"] == 2
     assert runs_list[0]["total_tokens"] == 50
+
+    traces = client.get(f"/runs/{run_id}/traces").json()
+    assert isinstance(traces, list)
+    assert len(traces) == len(detail["traces"])
+    assert any(ev["event_type"] == "critic_review" for ev in traces)
+    assert client.get("/runs/does-not-exist/traces").status_code == 404
     store.close()
 
 
@@ -150,3 +160,118 @@ def test_unknown_run_returns_404() -> None:
     assert client.get("/runs/does-not-exist").status_code == 404
     assert client.post("/runs/does-not-exist/resume").status_code == 404
     store.close()
+
+
+def test_api_approval_approve_reject_and_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "api_approvals.db"
+    workspace = tmp_path / "workspace"
+    plan_json = json.dumps(
+        {"tasks": [{"id": "t1", "title": "Write", "description": "Save api.txt"}]}
+    )
+
+    store_1 = SQLiteStateStore(db_path)
+    llm_1 = MockProvider(
+        [
+            plan_json,
+            make_tool_call_response(
+                [
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "api.txt", "content": "approved via api"},
+                    )
+                ]
+            ),
+        ],
+        name="mock",
+    )
+
+    def factory_1(s: SQLiteStateStore, cfg: OrchestratorConfig) -> Orchestrator:
+        return Orchestrator(
+            llm_client=FallbackLLMClient([llm_1]),
+            tool_registry=create_default_registry(workspace_dir=workspace),
+            state_store=s,
+            workspace_dir=workspace,
+            config=cfg,
+        )
+
+    app_1 = create_app(state_store=store_1, orchestrator_factory=factory_1)
+    client_1 = TestClient(app_1)
+    created = client_1.post("/runs", json={"goal": "Save api.txt", "enable_critic": False}).json()
+    run_id = created["id"]
+
+    paused = _wait_for_status(client_1, run_id, {"awaiting_approval"})
+    assert not (workspace / "api.txt").exists()
+    assert len(paused["pending_approvals"]) == 1
+    approval_id = paused["pending_approvals"][0]["id"]
+    assert paused["pending_approvals"][0]["file_path"] == "api.txt"
+    assert paused["pending_approvals"][0]["content"] == "approved via api"
+    store_1.close()
+
+    # Simulate server restart with fresh store & app pointing to the same SQLite DB.
+    store_2 = SQLiteStateStore(db_path)
+    llm_2 = MockProvider(["Finished after approval."], name="mock")
+
+    def factory_2(s: SQLiteStateStore, cfg: OrchestratorConfig) -> Orchestrator:
+        return Orchestrator(
+            llm_client=FallbackLLMClient([llm_2]),
+            tool_registry=create_default_registry(workspace_dir=workspace),
+            state_store=s,
+            workspace_dir=workspace,
+            config=cfg,
+        )
+
+    app_2 = create_app(state_store=store_2, orchestrator_factory=factory_2)
+    client_2 = TestClient(app_2)
+
+    after_restart = client_2.get(f"/runs/{run_id}").json()
+    assert after_restart["status"] == "awaiting_approval"
+    assert len(after_restart["pending_approvals"]) == 1
+
+    approve_resp = client_2.post(f"/runs/{run_id}/approvals/{approval_id}/approve")
+    assert approve_resp.status_code == 202
+
+    finished = _wait_for_status(client_2, run_id, {"completed", "failed"})
+    assert finished["status"] == "completed"
+    assert finished["pending_approvals"] == []
+    assert (workspace / "api.txt").read_text(encoding="utf-8") == "approved via api"
+
+    # Now test reject endpoint on a second run.
+    llm_3 = MockProvider(
+        [
+            plan_json,
+            make_tool_call_response(
+                [
+                    ToolCall(
+                        id="w2",
+                        name="write_file",
+                        arguments={"path": "reject.txt", "content": "should not exist"},
+                    )
+                ]
+            ),
+        ],
+        name="mock",
+    )
+
+    def factory_3(s: SQLiteStateStore, cfg: OrchestratorConfig) -> Orchestrator:
+        return Orchestrator(
+            llm_client=FallbackLLMClient([llm_3]),
+            tool_registry=create_default_registry(workspace_dir=workspace),
+            state_store=s,
+            workspace_dir=workspace,
+            config=cfg,
+        )
+
+    app_3 = create_app(state_store=store_2, orchestrator_factory=factory_3)
+    client_3 = TestClient(app_3)
+    run_2 = client_3.post("/runs", json={"goal": "Save reject.txt", "enable_critic": False}).json()
+    paused_2 = _wait_for_status(client_3, run_2["id"], {"awaiting_approval"})
+    appr_2 = paused_2["pending_approvals"][0]["id"]
+
+    rej_resp = client_3.post(f"/runs/{run_2['id']}/approvals/{appr_2}/reject")
+    assert rej_resp.status_code == 200
+    assert rej_resp.json()["status"] == "failed"
+    assert not (workspace / "reject.txt").exists()
+    detail_2 = client_3.get(f"/runs/{run_2['id']}").json()
+    assert detail_2["tasks"][0]["attempt"] == 1
+    store_2.close()

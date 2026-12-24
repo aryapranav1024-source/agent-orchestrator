@@ -4,6 +4,7 @@ from orchestrator.llm.base import LLMClient, LLMProvider
 from orchestrator.llm.client import (
     FallbackLLMClient,
     RetryConfig,
+    bind_trace_callback,
     create_default_client,
     load_env_file,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "TokenUsage",
     "ToolCall",
     "ToolDefinition",
+    "bind_trace_callback",
     "create_default_client",
     "load_env_file",
     "make_json_mock",
