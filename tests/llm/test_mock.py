@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from orchestrator.llm.mock import MockProvider, make_json_mock
-from orchestrator.llm.models import LLMResponse, LLMTransientError, Message
+from orchestrator.llm.mock import MockProvider, make_json_mock, make_tool_call_response
+from orchestrator.llm.models import LLMResponse, LLMTransientError, Message, ToolCall
 
 
 def test_mock_provider_replays_responses_and_records_calls() -> None:
@@ -49,3 +49,13 @@ def test_make_json_mock() -> None:
     mock = make_json_mock({"status": "ok"})
     resp = mock.generate([Message(role="user", content="check")])
     assert json.loads(resp.content) == {"status": "ok"}
+
+
+def test_make_tool_call_response() -> None:
+    resp = make_tool_call_response(
+        [ToolCall(id="t1", name="calculator", arguments={"expression": "1+1"})],
+        content="Thinking...",
+    )
+    assert resp.content == "Thinking..."
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].name == "calculator"

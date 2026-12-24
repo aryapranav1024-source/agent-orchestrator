@@ -14,6 +14,7 @@ from orchestrator.llm.models import (
     LLMRateLimitError,
     LLMTransientError,
     Message,
+    ToolCall,
     ToolDefinition,
 )
 
@@ -92,6 +93,11 @@ def test_gemini_generate_parses_text_tools_and_usage() -> None:
     assert body["generationConfig"]["responseMimeType"] == "application/json"
     assert body["generationConfig"]["maxOutputTokens"] == 100
     assert body["tools"][0]["functionDeclarations"][0]["name"] == "calc"
+    # Tool result should be serialized as a functionResponse part.
+    assert body["contents"][-1]["parts"][0]["functionResponse"] == {
+        "name": "calc",
+        "response": {"result": "4"},
+    }
 
     assert resp.provider == "gemini"
     assert resp.content == "Hello from Gemini"
@@ -122,6 +128,42 @@ def test_gemini_status_error_mapping(
     provider = GeminiProvider(api_key="k", http_client=_mock_client(transport))
     with pytest.raises(expected_exc):
         provider.generate([Message(role="user", content="hi")])
+
+
+def test_gemini_serializes_assistant_tool_calls() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Done"}]}}]},
+        )
+
+    provider = GeminiProvider(api_key="k", http_client=_mock_client(httpx.MockTransport(handler)))
+    resp = provider.generate(
+        [
+            Message(role="user", content="Compute 2+2"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="calculator", arguments={"expression": "2+2"})],
+            ),
+            Message(role="tool", name="calculator", tool_call_id="c1", content="4"),
+        ]
+    )
+
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["contents"][1] == {
+        "role": "model",
+        "parts": [{"functionCall": {"name": "calculator", "args": {"expression": "2+2"}}}],
+    }
+    assert body["contents"][2] == {
+        "role": "user",
+        "parts": [{"functionResponse": {"name": "calculator", "response": {"result": "4"}}}],
+    }
+    assert resp.content == "Done"
 
 
 def test_gemini_timeout_maps_to_transient_error() -> None:

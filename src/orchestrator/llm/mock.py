@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from orchestrator.llm.models import LLMResponse, Message, TokenUsage, ToolDefinition
+from orchestrator.llm.models import LLMResponse, Message, TokenUsage, ToolCall, ToolDefinition
 
 MockItem = str | LLMResponse | Exception | Callable[[list[Message]], LLMResponse | str]
 
@@ -98,3 +98,22 @@ def make_json_mock(payload: dict[str, Any], **kwargs: Any) -> MockProvider:
     import json
 
     return MockProvider([json.dumps(payload)], **kwargs)
+
+
+def make_tool_call_response(
+    tool_calls: list[ToolCall],
+    *,
+    content: str = "",
+    provider: str = "mock",
+    model: str = "mock-model",
+    usage: TokenUsage | None = None,
+) -> LLMResponse:
+    """Build a mock LLMResponse requesting one or more tool calls."""
+    return LLMResponse(
+        content=content,
+        model=model,
+        provider=provider,
+        usage=usage or TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        latency_ms=1.0,
+        tool_calls=list(tool_calls),
+    )

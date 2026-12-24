@@ -14,6 +14,7 @@ from orchestrator.llm.models import (
     LLMRateLimitError,
     LLMTransientError,
     Message,
+    ToolCall,
     ToolDefinition,
 )
 
@@ -125,6 +126,51 @@ def test_groq_status_error_mapping(
     provider = GroqProvider(api_key="k", http_client=_mock_client(transport))
     with pytest.raises(expected_exc):
         provider.generate([Message(role="user", content="hi")])
+
+
+def test_groq_serializes_assistant_tool_calls_and_tool_results() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "The answer is 4."}}]},
+        )
+
+    provider = GroqProvider(api_key="k", http_client=_mock_client(httpx.MockTransport(handler)))
+    resp = provider.generate(
+        [
+            Message(role="user", content="Compute 2+2"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="call_42", name="calculator", arguments={"expression": "2+2"})],
+            ),
+            Message(role="tool", name="calculator", tool_call_id="call_42", content="4"),
+        ]
+    )
+
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["messages"][1] == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_42",
+                "type": "function",
+                "function": {"name": "calculator", "arguments": '{"expression": "2+2"}'},
+            }
+        ],
+    }
+    assert body["messages"][2] == {
+        "role": "tool",
+        "content": "4",
+        "name": "calculator",
+        "tool_call_id": "call_42",
+    }
+    assert resp.content == "The answer is 4."
 
 
 def test_groq_network_error_maps_to_transient_error() -> None:

@@ -63,7 +63,24 @@ class GroqProvider:
     ) -> dict[str, Any]:
         serialized_messages: list[dict[str, Any]] = []
         for msg in messages:
-            item: dict[str, Any] = {"role": msg.role, "content": msg.content}
+            if msg.role == "assistant" and msg.tool_calls:
+                item: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": msg.content if msg.content else None,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": json.dumps(call.arguments),
+                            },
+                        }
+                        for call in msg.tool_calls
+                    ],
+                }
+            else:
+                item = {"role": msg.role, "content": msg.content}
             if msg.name:
                 item["name"] = msg.name
             if msg.tool_call_id:

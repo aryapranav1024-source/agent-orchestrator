@@ -10,7 +10,7 @@ from orchestrator.llm.client import (
 from orchestrator.llm.gemini import GeminiProvider
 from orchestrator.llm.groq import GroqProvider
 from orchestrator.llm.logging import TokenLogEntry, TokenLogger
-from orchestrator.llm.mock import MockProvider, RecordedCall, make_json_mock
+from orchestrator.llm.mock import MockProvider, RecordedCall, make_json_mock, make_tool_call_response
 from orchestrator.llm.models import (
     LLMAuthError,
     LLMExhaustedError,
@@ -48,4 +48,5 @@ __all__ = [
     "create_default_client",
     "load_env_file",
     "make_json_mock",
+    "make_tool_call_response",
 ]
