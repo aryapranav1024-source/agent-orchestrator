@@ -1,0 +1,12 @@
+# Progress
+
+Update this checklist after each task.
+
+- [x] 1. Architecture
+- [ ] 2. LLM client
+- [ ] 3. Agent and tools
+- [ ] 4. Orchestrator
+- [ ] 5. Critic
+- [ ] 6. API and dashboard
+- [ ] 7. Extras
+- [ ] 8. README and evaluation
