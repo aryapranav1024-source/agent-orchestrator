@@ -12,6 +12,7 @@ from orchestrator.llm.models import (
     LLMAuthError,
     LLMProviderError,
     LLMRateLimitError,
+    LLMToolUseError,
     LLMTransientError,
     Message,
     ToolCall,
@@ -171,6 +172,76 @@ def test_groq_serializes_assistant_tool_calls_and_tool_results() -> None:
         "tool_call_id": "call_42",
     }
     assert resp.content == "The answer is 4."
+
+
+def test_groq_tool_use_failed_retries_with_correction_up_to_2_times() -> None:
+    calls: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode()))
+        if len(calls) < 3:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Failed to call a function.",
+                        "type": "invalid_request_error",
+                        "code": "tool_use_failed",
+                        "failed_generation": "<function=web_search {}></function>",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Recovered after correction"}}]},
+        )
+
+    provider = GroqProvider(api_key="k", http_client=_mock_client(httpx.MockTransport(handler)))
+    resp = provider.generate([Message(role="user", content="Search Eiffel Tower")])
+
+    assert resp.content == "Recovered after correction"
+    assert len(calls) == 3  # 1 initial + 2 corrective retries
+    last_msg = calls[-1]["messages"][-1]
+    assert "tool_use_failed" in last_msg["content"]
+    assert "query" in last_msg["content"]
+
+
+def test_groq_tool_use_failed_exhausts_after_2_retries() -> None:
+    count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Failed to call a function.",
+                    "type": "invalid_request_error",
+                    "code": "tool_use_failed",
+                    "failed_generation": "bad",
+                }
+            },
+        )
+
+    provider = GroqProvider(api_key="k", http_client=_mock_client(httpx.MockTransport(handler)))
+    with pytest.raises(LLMToolUseError):
+        provider.generate([Message(role="user", content="Search")])
+    assert count == 3
+
+
+def test_groq_429_parses_retry_after_header() -> None:
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            429,
+            headers={"retry-after": "3.5"},
+            text="rate limited",
+        )
+    )
+    provider = GroqProvider(api_key="k", http_client=_mock_client(transport))
+    with pytest.raises(LLMRateLimitError) as exc_info:
+        provider.generate([Message(role="user", content="hi")])
+    assert exc_info.value.retry_after == 3.5
 
 
 def test_groq_network_error_maps_to_transient_error() -> None:

@@ -23,6 +23,36 @@ from orchestrator.llm.models import (
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator"
+
+
+def _parse_gemini_retry_after(response: httpx.Response) -> float | None:
+    """Extract suggested retry delay in seconds from Retry-After header or RetryInfo."""
+    header = response.headers.get("retry-after")
+    if header:
+        try:
+            value = float(header.strip())
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    details = (data.get("error") or {}).get("details") or []
+    for item in details:
+        if isinstance(item, dict) and item.get("retryDelay"):
+            raw_delay = str(item["retryDelay"]).strip()
+            if raw_delay.endswith("s"):
+                raw_delay = raw_delay[:-1]
+            try:
+                value = float(raw_delay)
+                if value >= 0:
+                    return value
+            except ValueError:
+                continue
+    return None
 
 
 class GeminiProvider:
@@ -76,7 +106,10 @@ class GeminiProvider:
                             "functionCall": {
                                 "name": call.name,
                                 "args": call.arguments,
-                            }
+                            },
+                            "thoughtSignature": (
+                                call.thought_signature or SKIP_THOUGHT_SIGNATURE_VALIDATOR
+                            ),
                         }
                     )
                 if not parts:
@@ -141,11 +174,13 @@ class GeminiProvider:
                 if "functionCall" in part:
                     fc = part["functionCall"]
                     args = fc.get("args")
+                    sig = part.get("thoughtSignature")
                     tool_calls.append(
                         ToolCall(
                             id=str(fc.get("id") or uuid.uuid4().hex),
                             name=str(fc.get("name", "")),
                             arguments=args if isinstance(args, dict) else {},
+                            thought_signature=str(sig) if sig else None,
                         )
                     )
 
@@ -180,10 +215,12 @@ class GeminiProvider:
                 status_code=status,
             )
         if status == 429:
+            retry_after = _parse_gemini_retry_after(response)
             raise LLMRateLimitError(
                 f"Gemini rate limit hit (429): {detail}",
                 provider=self.name,
                 status_code=status,
+                retry_after=retry_after,
             )
         if status >= 500:
             raise LLMTransientError(

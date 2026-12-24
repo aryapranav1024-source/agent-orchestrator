@@ -15,6 +15,7 @@ from orchestrator.llm.models import (
     LLMProviderError,
     LLMRateLimitError,
     LLMResponse,
+    LLMToolUseError,
     LLMTransientError,
     Message,
     TokenUsage,
@@ -24,6 +25,18 @@ from orchestrator.llm.models import (
 
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+MAX_TOOL_USE_RETRIES = 2
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    header = response.headers.get("retry-after")
+    if not header:
+        return None
+    try:
+        value = float(header.strip())
+        return value if value >= 0 else None
+    except ValueError:
+        return None
 
 
 class GroqProvider:
@@ -169,11 +182,25 @@ class GroqProvider:
                 status_code=status,
             )
         if status == 429:
+            retry_after = _parse_retry_after(response)
             raise LLMRateLimitError(
                 f"Groq rate limit hit (429): {detail}",
                 provider=self.name,
                 status_code=status,
+                retry_after=retry_after,
             )
+        if status == 400:
+            try:
+                err_obj = (response.json() or {}).get("error") or {}
+            except ValueError:
+                err_obj = {}
+            if err_obj.get("code") == "tool_use_failed":
+                raise LLMToolUseError(
+                    f"Groq tool_use_failed (400): {err_obj.get('message', detail)}",
+                    provider=self.name,
+                    status_code=status,
+                    failed_generation=err_obj.get("failed_generation"),
+                )
         if status >= 500:
             raise LLMTransientError(
                 f"Groq server error ({status}): {detail}",
@@ -200,34 +227,60 @@ class GroqProvider:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
-        payload = self._build_payload(
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=json_mode,
-            tools=tools,
-        )
+        working_messages = list(messages)
 
-        start = time.perf_counter()
-        try:
-            if self._http_client is not None:
-                response = self._http_client.post(
-                    self.api_url, headers=headers, json=payload, timeout=self.timeout
+        for attempt in range(MAX_TOOL_USE_RETRIES + 1):
+            payload = self._build_payload(
+                working_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+                tools=tools,
+            )
+
+            start = time.perf_counter()
+            try:
+                if self._http_client is not None:
+                    response = self._http_client.post(
+                        self.api_url, headers=headers, json=payload, timeout=self.timeout
+                    )
+                else:
+                    with httpx.Client(timeout=self.timeout) as client:
+                        response = client.post(self.api_url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise LLMTransientError(
+                    f"Groq request timed out: {exc}",
+                    provider=self.name,
+                ) from exc
+            except httpx.RequestError as exc:
+                raise LLMTransientError(
+                    f"Groq network error: {exc}",
+                    provider=self.name,
+                ) from exc
+
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            try:
+                self._raise_for_status(response)
+            except LLMToolUseError as exc:
+                if attempt >= MAX_TOOL_USE_RETRIES:
+                    raise
+                failed_hint = (
+                    f" Invalid output was: {exc.failed_generation}."
+                    if exc.failed_generation
+                    else ""
                 )
-            else:
-                with httpx.Client(timeout=self.timeout) as client:
-                    response = client.post(self.api_url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise LLMTransientError(
-                f"Groq request timed out: {exc}",
-                provider=self.name,
-            ) from exc
-        except httpx.RequestError as exc:
-            raise LLMTransientError(
-                f"Groq network error: {exc}",
-                provider=self.name,
-            ) from exc
+                working_messages.append(
+                    Message(
+                        role="user",
+                        content=(
+                            "Your previous tool call failed validation (tool_use_failed)."
+                            f"{failed_hint} "
+                            "Call the tool using valid structured JSON matching the exact schema, "
+                            "including all required arguments (for example, 'query' for web_search)."
+                        ),
+                    )
+                )
+                continue
+            return self._parse_response(response.json(), latency_ms)
 
-        latency_ms = (time.perf_counter() - start) * 1000.0
-        self._raise_for_status(response)
-        return self._parse_response(response.json(), latency_ms)
+        raise LLMToolUseError("Groq tool_use_failed retries exhausted.", provider=self.name)

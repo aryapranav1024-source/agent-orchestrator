@@ -15,7 +15,11 @@ SearchFn = Callable[[str, int], list[dict[str, Any]]]
 class WebSearchArgs(BaseModel):
     """Input arguments for the web_search tool."""
 
-    query: str = Field(..., min_length=1, description="Search query string.")
+    query: str = Field(
+        ...,
+        min_length=1,
+        description="REQUIRED non-empty search query string (example: {'query': 'Eiffel Tower height'}).",
+    )
     max_results: int = Field(
         default=5,
         ge=1,
@@ -55,7 +59,10 @@ def make_web_search_tool(search_fn: SearchFn | None = None) -> Tool:
 
     return Tool(
         name="web_search",
-        description="Search the web using DuckDuckGo (ddgs) and return top results with URLs and snippets.",
+        description=(
+            "Search the web using DuckDuckGo (ddgs) and return top results with URLs and snippets. "
+            "ALWAYS pass a non-empty 'query' string argument."
+        ),
         args_model=WebSearchArgs,
         handler=_run,
     )

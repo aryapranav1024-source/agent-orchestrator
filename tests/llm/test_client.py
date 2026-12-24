@@ -35,7 +35,7 @@ def test_client_retries_then_succeeds_on_primary() -> None:
     sleeps: list[float] = []
     primary = MockProvider(
         [
-            LLMRateLimitError("429", provider="gemini"),
+            LLMTransientError("503", provider="gemini", status_code=503),
             "recovered",
         ],
         name="gemini",
@@ -56,6 +56,30 @@ def test_client_retries_then_succeeds_on_primary() -> None:
     assert len(fallback.calls) == 0
     assert token_logger.entries[0].attempt == 2
     assert token_logger.entries[0].fallback_used is False
+
+
+def test_client_429_waits_for_retry_after_then_falls_back() -> None:
+    sleeps: list[float] = []
+    gemini = MockProvider(
+        [LLMRateLimitError("429", provider="gemini", retry_after=3.2)],
+        name="gemini",
+    )
+    groq = MockProvider(["from groq"], name="groq")
+    token_logger = TokenLogger()
+
+    client = FallbackLLMClient(
+        [gemini, groq],
+        retry_config=RetryConfig(max_retries=3, base_delay=0.5, jitter=False),
+        token_logger=token_logger,
+        sleep_fn=sleeps.append,
+    )
+    resp = client.generate([Message(role="user", content="hi")])
+
+    assert resp.provider == "groq"
+    assert resp.content == "from groq"
+    assert sleeps == [3.2]
+    assert len(gemini.calls) == 1
+    assert token_logger.entries[0].fallback_used is True
 
 
 def test_client_falls_back_after_retry_exhaustion() -> None:

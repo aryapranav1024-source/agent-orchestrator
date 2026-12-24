@@ -5,7 +5,7 @@ Update this checklist after each task.
 - [x] 1. Architecture
 - [x] 2. LLM client
 - [x] 3. Agent and tools
-- [ ] 4. Orchestrator
+- [x] 4. Orchestrator
 - [ ] 5. Critic
 - [ ] 6. API and dashboard
 - [ ] 7. Extras

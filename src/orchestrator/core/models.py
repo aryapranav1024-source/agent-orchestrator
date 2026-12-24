@@ -1,0 +1,135 @@
+"""Shared Pydantic models for execution plans, runs, tasks, and config."""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+RunStatus = Literal["pending", "planning", "running", "completed", "failed", "cancelled"]
+TaskStatus = Literal["pending", "ready", "running", "completed", "failed", "skipped"]
+
+
+class TaskSpec(BaseModel):
+    """A single planned task node in an ExecutionPlan DAG."""
+
+    id: str = Field(..., min_length=1, description="Unique task identifier within the plan.")
+    title: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+    role: str = Field(default="worker", min_length=1)
+    depends_on: list[str] = Field(default_factory=list)
+    acceptance_criteria: str = Field(default="")
+
+
+class ExecutionPlan(BaseModel):
+    """Validated directed acyclic graph (DAG) of tasks produced by the Planner."""
+
+    tasks: list[TaskSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dag(self) -> ExecutionPlan:
+        if not self.tasks:
+            raise ValueError("ExecutionPlan must contain at least one task.")
+
+        seen_ids: set[str] = set()
+        for task in self.tasks:
+            if task.id in seen_ids:
+                raise ValueError(f"Duplicate task ID found: '{task.id}'.")
+            seen_ids.add(task.id)
+
+        indegree: dict[str, int] = {task.id: 0 for task in self.tasks}
+        dependents: dict[str, list[str]] = {task.id: [] for task in self.tasks}
+
+        for task in self.tasks:
+            seen_deps: set[str] = set()
+            for dep in task.depends_on:
+                if dep == task.id:
+                    raise ValueError(f"Task '{task.id}' cannot depend on itself (cycle).")
+                if dep not in seen_ids:
+                    raise ValueError(
+                        f"Task '{task.id}' depends on unknown task ID '{dep}'."
+                    )
+                if dep in seen_deps:
+                    continue
+                seen_deps.add(dep)
+                indegree[task.id] += 1
+                dependents[dep].append(task.id)
+
+        queue: deque[str] = deque(tid for tid, deg in indegree.items() if deg == 0)
+        visited = 0
+        while queue:
+            current = queue.popleft()
+            visited += 1
+            for nxt in dependents[current]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+
+        if visited != len(self.tasks):
+            raise ValueError("ExecutionPlan contains a dependency cycle.")
+
+        return self
+
+    def topological_order(self) -> list[TaskSpec]:
+        """Return tasks ordered so every dependency appears before its dependents."""
+        task_map = {task.id: task for task in self.tasks}
+        indegree: dict[str, int] = {task.id: 0 for task in self.tasks}
+        dependents: dict[str, list[str]] = {task.id: [] for task in self.tasks}
+
+        for task in self.tasks:
+            for dep in dict.fromkeys(task.depends_on):
+                indegree[task.id] += 1
+                dependents[dep].append(task.id)
+
+        queue: deque[str] = deque(task.id for task in self.tasks if indegree[task.id] == 0)
+        ordered: list[TaskSpec] = []
+        while queue:
+            current = queue.popleft()
+            ordered.append(task_map[current])
+            for nxt in dependents[current]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+        return ordered
+
+
+class OrchestratorConfig(BaseModel):
+    """Runtime guardrails for the Orchestrator engine."""
+
+    max_concurrency: int = Field(default=1, ge=1)
+    task_timeout_seconds: float = Field(default=60.0, gt=0)
+    max_task_retries: int = Field(default=2, ge=0, le=2)
+    max_agent_steps: int = Field(default=8, ge=1)
+
+
+class TaskRecord(BaseModel):
+    """Persisted state of a task within a run."""
+
+    run_id: str
+    id: str
+    title: str
+    description: str
+    role: str
+    acceptance_criteria: str = ""
+    depends_on: list[str] = Field(default_factory=list)
+    status: TaskStatus = "pending"
+    attempt: int = 0
+    max_retries: int = 2
+    output: str | None = None
+    error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class RunRecord(BaseModel):
+    """Persisted state of an orchestration run."""
+
+    id: str
+    goal: str
+    status: RunStatus = "pending"
+    final_output: str | None = None
+    config: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
+    total_tokens: int = 0
+    created_at: str
+    updated_at: str

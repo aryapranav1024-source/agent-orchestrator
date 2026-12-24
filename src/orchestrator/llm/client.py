@@ -21,6 +21,7 @@ from orchestrator.llm.models import (
     LLMAuthError,
     LLMExhaustedError,
     LLMProviderError,
+    LLMRateLimitError,
     LLMResponse,
     Message,
     ToolDefinition,
@@ -36,6 +37,7 @@ class RetryConfig:
     max_retries: int = 3
     base_delay: float = 0.5
     max_delay: float = 8.0
+    max_retry_after: float = 60.0
     backoff_factor: float = 2.0
     jitter: bool = True
 
@@ -98,6 +100,22 @@ class FallbackLLMClient:
                         fallback_used=fallback_used,
                     )
                     return response
+                except LLMRateLimitError as exc:
+                    errors.append((provider.name, exc))
+                    delay = (
+                        min(exc.retry_after, self.retry_config.max_retry_after)
+                        if exc.retry_after is not None
+                        else self.retry_config.compute_delay(1)
+                    )
+                    logger.warning(
+                        "llm_rate_limited provider=%s delay=%.2fs fallback=True error=%s",
+                        provider.name,
+                        delay,
+                        exc,
+                    )
+                    if delay > 0:
+                        self._sleep(delay)
+                    break
                 except LLMProviderError as exc:
                     errors.append((provider.name, exc))
                     can_retry = exc.retryable and attempt <= self.retry_config.max_retries

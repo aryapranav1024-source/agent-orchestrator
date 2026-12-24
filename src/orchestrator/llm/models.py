@@ -25,6 +25,7 @@ class ToolCall(BaseModel):
     id: str
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    thought_signature: str | None = None
 
 
 class ToolDefinition(BaseModel):
@@ -67,11 +68,13 @@ class LLMProviderError(RuntimeError):
         provider: str,
         status_code: int | None = None,
         retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class LLMAuthError(LLMProviderError):
@@ -101,13 +104,35 @@ class LLMRateLimitError(LLMProviderError):
         *,
         provider: str,
         status_code: int | None = 429,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(
             message,
             provider=provider,
             status_code=status_code,
             retryable=True,
+            retry_after=retry_after,
         )
+
+
+class LLMToolUseError(LLMProviderError):
+    """Raised when a provider reports malformed tool calling (e.g. Groq tool_use_failed)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        status_code: int | None = 400,
+        failed_generation: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            provider=provider,
+            status_code=status_code,
+            retryable=False,
+        )
+        self.failed_generation = failed_generation
 
 
 class LLMTransientError(LLMProviderError):

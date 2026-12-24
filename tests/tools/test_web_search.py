@@ -34,6 +34,14 @@ def test_web_search_empty_results() -> None:
     assert "No results found" in res.output
 
 
+def test_web_search_schema_clearly_requires_query() -> None:
+    tool = make_web_search_tool(search_fn=lambda q, n: [])
+    defn = tool.to_definition()
+    assert "query" in defn.parameters_schema.get("required", [])
+    assert "query" in defn.description.lower()
+    assert "REQUIRED" in defn.parameters_schema["properties"]["query"]["description"]
+
+
 def test_web_search_handles_backend_error() -> None:
     def failing(query: str, max_results: int) -> list[dict[str, str]]:
         raise ConnectionError("network down")

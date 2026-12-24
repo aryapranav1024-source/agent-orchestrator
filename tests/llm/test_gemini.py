@@ -7,7 +7,11 @@ import json
 import httpx
 import pytest
 
-from orchestrator.llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
+from orchestrator.llm.gemini import (
+    DEFAULT_GEMINI_MODEL,
+    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+    GeminiProvider,
+)
 from orchestrator.llm.models import (
     LLMAuthError,
     LLMProviderError,
@@ -105,6 +109,7 @@ def test_gemini_generate_parses_text_tools_and_usage() -> None:
     assert len(resp.tool_calls) == 1
     assert resp.tool_calls[0].name == "calc"
     assert resp.tool_calls[0].arguments == {"x": 2}
+    assert resp.tool_calls[0].thought_signature is None
 
 
 @pytest.mark.parametrize(
@@ -130,7 +135,61 @@ def test_gemini_status_error_mapping(
         provider.generate([Message(role="user", content="hi")])
 
 
-def test_gemini_serializes_assistant_tool_calls() -> None:
+def test_gemini_preserves_and_replays_thought_signature() -> None:
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode()))
+        if len(captured_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "calculator",
+                                            "args": {"expression": "2+2"},
+                                        },
+                                        "thoughtSignature": "sig-from-gemini-123",
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "4"}]}}]},
+        )
+
+    provider = GeminiProvider(api_key="k", http_client=_mock_client(httpx.MockTransport(handler)))
+    first = provider.generate([Message(role="user", content="Compute 2+2")])
+    assert first.tool_calls[0].thought_signature == "sig-from-gemini-123"
+
+    second = provider.generate(
+        [
+            Message(role="user", content="Compute 2+2"),
+            Message(role="assistant", content="", tool_calls=first.tool_calls),
+            Message(role="tool", name="calculator", tool_call_id=first.tool_calls[0].id, content="4"),
+        ]
+    )
+    assert second.content == "4"
+    assert captured_bodies[1]["contents"][1] == {
+        "role": "model",
+        "parts": [
+            {
+                "functionCall": {"name": "calculator", "args": {"expression": "2+2"}},
+                "thoughtSignature": "sig-from-gemini-123",
+            }
+        ],
+    }
+
+
+def test_gemini_uses_skip_validator_sentinel_for_unsigned_groq_tool_call() -> None:
     captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -157,13 +216,42 @@ def test_gemini_serializes_assistant_tool_calls() -> None:
     assert isinstance(body, dict)
     assert body["contents"][1] == {
         "role": "model",
-        "parts": [{"functionCall": {"name": "calculator", "args": {"expression": "2+2"}}}],
+        "parts": [
+            {
+                "functionCall": {"name": "calculator", "args": {"expression": "2+2"}},
+                "thoughtSignature": SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+            }
+        ],
     }
     assert body["contents"][2] == {
         "role": "user",
         "parts": [{"functionResponse": {"name": "calculator", "response": {"result": "4"}}}],
     }
     assert resp.content == "Done"
+
+
+def test_gemini_429_parses_retry_delay() -> None:
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": "quota exceeded",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "4.5s",
+                        }
+                    ],
+                }
+            },
+        )
+    )
+    provider = GeminiProvider(api_key="k", http_client=_mock_client(transport))
+    with pytest.raises(LLMRateLimitError) as exc_info:
+        provider.generate([Message(role="user", content="hi")])
+    assert exc_info.value.retry_after == 4.5
 
 
 def test_gemini_timeout_maps_to_transient_error() -> None:
